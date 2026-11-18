@@ -1,5 +1,7 @@
 import * as THREE from 'three';
-import type { VoxelWorld } from './voxel';
+import { pelletCount, ShotgunTracers } from './shotgun-tracers';
+import type {SurfaceTarget,VoxelWorld} from './voxel';
+import type {ConstructionTruck} from './truck';
 import { unlockGameAudio } from './game-audio';
 
 const forward = new THREE.Vector3(0, 0, -1);
@@ -300,8 +302,13 @@ class Bits {
 }
 
 type Rocket = {mesh: THREE.Mesh; direction: THREE.Vector3; age: number; trail: number};
+type ChargeTarget=SurfaceTarget|{kind:'ground'}|{kind:'vehicle';part:number};
+type Contact={point:THREE.Vector3;normal:THREE.Vector3;material:string;target?:ChargeTarget};
+type ChargeAnchor={target:ChargeTarget;point:THREE.Vector3;rotation:THREE.Quaternion};
+type SavedAnchor={target:ChargeTarget;point:number[];rotation:number[]};
 type Charge = {
   mesh: THREE.Mesh; lamp: THREE.Mesh; velocity: THREE.Vector3; age: number; spin: number; resting: boolean;
+  anchor?:ChargeAnchor;
 };
 export const ToolSlot = {Sledgehammer: 0, Shotgun: 1, RPG: 2, TNT: 3} as const;
 const cooldowns = [.40, .48, .63, .33];
@@ -309,7 +316,7 @@ const animationTimes = [.37, .31, .39, .33];
 interface EquipmentCheckpoint {
   cooldown: number; seed: number;
   rockets: {position: number[]; direction: number[]; age: number; trail: number}[];
-  thrown: {kind: string; position: number[]; rotation: number[]; velocity: number[]; age: number; spin: number; resting: boolean}[];
+  thrown: {kind: string; position: number[]; rotation: number[]; velocity: number[]; age: number; spin: number; resting: boolean;anchor?:SavedAnchor}[];
 }
 const rocketBlastRadius = 3.45;
 const rocketSpeed = 32;
@@ -329,7 +336,7 @@ const surfaces: Record<string, {colors: number[]; shape: THREE.Vector3; scatter:
 
 export class Toolbelt {
   removed = 0;
-  onExplosion?: (position:THREE.Vector3,radius:number)=>void;
+  onExplosion?: (position:THREE.Vector3,radius:number,kind:'rpg'|'tnt')=>void;
   get charges() { return this.thrown.length; }
 
   private active = 0;
@@ -342,8 +349,14 @@ export class Toolbelt {
   private lampGeometry = new THREE.BoxGeometry(.036, .019, .010);
   private rockets: Rocket[] = [];
   private thrown: Charge[] = [];
+  private readonly chargeFrame=new THREE.Matrix4();
+  private readonly chargeRotation=new THREE.Quaternion();
+  private readonly sweepRight=new THREE.Vector3();
+  private readonly sweepUp=new THREE.Vector3();
+  private readonly sweepOrigin=new THREE.Vector3();
   private dust: Bits;
   private sparks: Bits;
+  private pelletTracers = new ShotgunTracers();
   private sound = new WorkshopAudio();
   private timer = 0;
   private motion = 0;
@@ -355,13 +368,14 @@ export class Toolbelt {
   private blastKick = 0;
   private flash=new THREE.PointLight(0xffbc6a,0,14,2);
 
-  constructor(private scene: THREE.Scene, private camera: THREE.PerspectiveCamera, private world: VoxelWorld) {
+  constructor(private scene: THREE.Scene, private camera: THREE.PerspectiveCamera, private world: VoxelWorld,private vehicle?:ConstructionTruck) {
     this.models = [hammer(this.material), shotgun(this.material), launcher(this.material), tnt(this.material, true)];
     this.models.forEach((model, i) => { model.visible = !i; this.mount.add(model); });
     this.mount.name = 'First-person tool';
     this.camera.add(this.mount);
     this.dust = new Bits(scene, 160, true);
     this.sparks = new Bits(scene, 160, false);
+    scene.add(this.pelletTracers);
     const rocket = new BlockModel();
     rocket.block(0, 0, 0, .14, .14, .44, 0x7f8969);
     rocket.block(0, 0, -.236, .122, .122, .086, 0xc57c43);
@@ -379,11 +393,13 @@ export class Toolbelt {
   setMuted(muted: boolean) { this.sound.setMuted(muted); }
   ringBell() { this.sound.play('bell'); }
   saveState(): EquipmentCheckpoint {
+    this.syncAttachments();
     return {
       cooldown:this.cooldown,seed:this.seed,
       rockets:this.rockets.map(r=>({position:r.mesh.position.toArray(),direction:r.direction.toArray(),age:r.age,trail:r.trail})),
       thrown:this.thrown.map(b=>({kind:'charge',position:b.mesh.position.toArray(),rotation:b.mesh.quaternion.toArray(),
-        velocity:b.velocity.toArray(),age:b.age,spin:b.spin,resting:b.resting}))
+        velocity:b.velocity.toArray(),age:b.age,spin:b.spin,resting:b.resting,
+        ...(b.anchor?{anchor:{target:{...b.anchor.target},point:b.anchor.point.toArray(),rotation:b.anchor.rotation.toArray()}}:{})}))
     };
   }
 
@@ -391,11 +407,23 @@ export class Toolbelt {
     if(!Array.isArray(data.rockets)||data.rockets.length>32||!Array.isArray(data.thrown)||data.thrown.length>86)throw Error('Invalid equipment checkpoint');
     const finiteVector = (v: number[], count: number) => Array.isArray(v) && v.length === count && v.every(Number.isFinite);
     const charges = data.thrown.filter(item => item?.kind === 'charge');
+    const validAnchor=(a:SavedAnchor)=>{
+      if(!a||!a.target||!finiteVector(a.point,3)||!finiteVector(a.rotation,4))return false;
+      const t=a.target;
+      switch(t.kind){
+        case 'ground':case 'terrain':return true;
+        case 'cell':return Number.isSafeInteger(t.key)&&t.key>=0&&typeof t.group==='string'&&t.group.length<=512;
+        case 'prop':return Number.isSafeInteger(t.index)&&t.index>=0;
+        case 'vehicle':return Number.isInteger(t.part)&&t.part>=0&&t.part<7;
+        default:return false;
+      }
+    };
     if (!Number.isFinite(data.cooldown) || data.cooldown < 0 || !Number.isInteger(data.seed) || charges.length > 64 ||
       data.rockets.some(r => !finiteVector(r.position, 3) || !finiteVector(r.direction, 3) || !Number.isFinite(r.age) || !Number.isFinite(r.trail)) ||
-      charges.some(b => !finiteVector(b.position, 3) || !finiteVector(b.velocity, 3) || !finiteVector(b.rotation, 4) || !Number.isFinite(b.age) || !Number.isFinite(b.spin)))
+      charges.some(b => !finiteVector(b.position, 3) || !finiteVector(b.velocity, 3) || !finiteVector(b.rotation, 4) || !Number.isFinite(b.age) || !Number.isFinite(b.spin) || (b.anchor!==undefined&&!validAnchor(b.anchor))))
       throw Error('Invalid equipment checkpoint');
     this.dust.clear(); this.sparks.clear(); this.flash.intensity = 0;
+    this.pelletTracers.visible = false;
     this.action = this.swap = this.blastKick = 0;
     for(const r of this.rockets)r.mesh.removeFromParent();
     for(const b of this.thrown)b.mesh.removeFromParent();
@@ -411,6 +439,7 @@ export class Toolbelt {
       body.mesh.position.fromArray(saved.position);body.mesh.quaternion.fromArray(saved.rotation);
       body.velocity.fromArray(saved.velocity);body.age=saved.age;body.spin=saved.spin;
       body.resting=saved.resting;
+      if(saved.anchor)body.anchor={target:{...saved.anchor.target},point:new THREE.Vector3().fromArray(saved.anchor.point),rotation:new THREE.Quaternion().fromArray(saved.anchor.rotation)};
       this.thrown.push(body);this.scene.add(body.mesh);
     }
   }
@@ -428,12 +457,16 @@ export class Toolbelt {
     return this.seed / 4294967296;
   }
 
-  private trace(origin: THREE.Vector3, dir: THREE.Vector3, range: number) {
-    const hit = this.world.raycast(origin, dir, range);
+  private trace(origin: THREE.Vector3, dir: THREE.Vector3, range: number,identify=false):Contact|null {
+    let hit:Contact|null=this.world.raycast(origin,dir,range,identify);
+    if(identify&&this.vehicle){
+      const part=this.vehicle.chargeHit(origin,dir,hit?Math.min(range,origin.distanceTo(hit.point)):range);
+      if(part)hit=part;
+    }
     if (dir.y < -.0001) {
       const distance = (ground - origin.y) / dir.y;
       if (distance >= 0 && distance < range && (!hit || distance < origin.distanceTo(hit.point))) {
-        return {point: origin.clone().addScaledVector(dir, distance), normal: up.clone(), material: 'stone'};
+        return {point: origin.clone().addScaledVector(dir, distance), normal: up.clone(), material: 'stone',target:{kind:'ground'}};
       }
     }
     return hit;
@@ -462,20 +495,23 @@ export class Toolbelt {
         const rotation = this.camera.getWorldQuaternion(new THREE.Quaternion());
         const right = new THREE.Vector3(1, 0, 0).applyQuaternion(rotation);
         const vertical = up.clone().applyQuaternion(rotation);
-        const muzzle = new THREE.Vector3(0, .03, -.49).applyMatrix4(this.models[ToolSlot.Shotgun].matrixWorld);
+        const muzzle = this.models[ToolSlot.Shotgun].localToWorld(new THREE.Vector3(0, .03, -.49));
         this.sparks.emit(muzzle, direction.clone().multiplyScalar(1.5), 0xffda88, .055, .15, this.timer);
         this.dust.emit(muzzle, direction.clone().multiplyScalar(1.7), 0xc3b79a, .36, .12, this.timer);
         // Resolve a single spread against the pre-shot scene before removing any cells.
         const hits = [];
         const rotationOffset = this.random() * Math.PI * 2;
-        for (let i = 0; i < 9; i++) {
+        const range = 47;
+        for (let i = 0; i < pelletCount; i++) {
           const angle = i * 2.39996 + rotationOffset;
-          const spread = .071 * Math.sqrt(i / 8);
+          const spread = .071 * Math.sqrt(i / (pelletCount - 1));
           const ray = direction.clone().addScaledVector(right, Math.cos(angle) * spread)
             .addScaledVector(vertical, Math.sin(angle) * spread).normalize();
-          const hit = this.trace(position, ray, 47);
+          const hit = this.trace(position, ray, range);
+          this.pelletTracers.mark(i, hit?.point ?? position.clone().addScaledVector(ray, range));
           if (hit) hits.push(hit);
         }
+        this.pelletTracers.fire(muzzle);
         for (const hit of hits) {
           this.removed += this.world.damage(hit.point.clone().addScaledVector(hit.normal, -.085), .34, .81);
           this.impact(hit.point, hit.normal, hit.material, 3);
@@ -503,10 +539,11 @@ export class Toolbelt {
   }
 
   detonate() {
+    this.syncAttachments();
     let count = 0;
     for (let i = this.thrown.length - 1; i >= 0; i--) {
       const body = this.thrown[i];
-      this.explode(body.mesh.position, tntBlastRadius, count++ < 2);
+      this.explode(body.mesh.position, tntBlastRadius, count++ < 2,'tnt');
       body.mesh.removeFromParent();
       this.thrown.splice(i, 1);
     }
@@ -523,6 +560,37 @@ export class Toolbelt {
     return {mesh, lamp, velocity: new THREE.Vector3(), age: 0, spin: 0, resting: false};
   }
 
+  private targetFrame(target:ChargeTarget){
+    if(target.kind==='ground'){this.chargeFrame.identity();return true;}
+    if(target.kind==='vehicle')return this.vehicle?.chargeFrame(target.part,this.chargeFrame)??false;
+    return this.world.attachmentFrame(target,this.chargeFrame);
+  }
+  private followAttachment(body:Charge){
+    const a=body.anchor;if(!a)return false;
+    if(!this.targetFrame(a.target)){body.anchor=undefined;body.resting=false;return false;}
+    body.mesh.position.copy(a.point).applyMatrix4(this.chargeFrame);
+    body.mesh.quaternion.setFromRotationMatrix(this.chargeFrame).multiply(a.rotation);
+    return true;
+  }
+  syncAttachments(){for(const charge of this.thrown)if(charge.anchor)this.followAttachment(charge);}
+
+  private attachCharge(body:Charge,hit:Contact){
+    if(!hit.target||!this.targetFrame(hit.target))return false;
+    const normal=hit.normal.clone();if(normal.dot(body.velocity)>0)normal.negate();
+    const vertical=up.clone().projectOnPlane(normal);
+    if(vertical.lengthSq()<.025)vertical.set(0,0,-1).projectOnPlane(normal);
+    vertical.normalize();
+    const right=new THREE.Vector3().crossVectors(vertical,normal);
+    // The back strap lies 0.042 model units behind the origin. Put it against
+    // the hit plane with the blinking face turned toward the player.
+    body.mesh.position.copy(hit.point).addScaledVector(normal,.042*body.mesh.scale.z+.001);
+    body.mesh.quaternion.setFromRotationMatrix(new THREE.Matrix4().makeBasis(right,vertical,normal));
+    this.chargeRotation.setFromRotationMatrix(this.chargeFrame).invert();
+    body.anchor={target:hit.target,point:body.mesh.position.clone().applyMatrix4(this.chargeFrame.invert()),rotation:this.chargeRotation.multiply(body.mesh.quaternion).clone()};
+    const speed=body.velocity.length();if(speed>2.5)this.sound.play('bounce',Math.min(.58,speed*.055));
+    body.resting=true;body.spin=0;body.velocity.set(0,0,0);return true;
+  }
+
   private throwCharge(origin: THREE.Vector3, direction: THREE.Vector3) {
     const body = this.createCharge();
     const {mesh,velocity}=body;
@@ -530,7 +598,7 @@ export class Toolbelt {
     const release = direction.clone().multiplyScalar(.52).addScaledVector(side, .12).addScaledVector(up, -.11);
     const reach = release.length();
     release.normalize();
-    const obstacle = this.trace(origin, release, reach + .13);
+    const obstacle = this.trace(origin, release, reach + .07,true);
     const offset = obstacle ? Math.max(0, origin.distanceTo(obstacle.point) - .16) : reach;
     mesh.position.copy(origin).addScaledVector(release, offset);
     mesh.rotation.set(.3, this.random() * .5, -.2);
@@ -541,41 +609,44 @@ export class Toolbelt {
     this.thrown.push(body);
     this.scene.add(mesh);
     this.sound.play('throw');
+    if(obstacle)this.attachCharge(body,obstacle);
   }
 
   private updateCharge(body: Charge, dt: number) {
     const {mesh, velocity} = body;
-    const radius = .135;
-    if (body.resting) {
-      if (mesh.position.y <= ground + radius + .012 || this.trace(mesh.position, down, radius + .027)) return;
-      body.resting = false;
+    if(this.followAttachment(body))return;
+    if(body.resting){
+      // Old saves store a settled charge at its former bounce radius.
+      const under=this.trace(mesh.position,down,.19,true);
+      if(under&&this.attachCharge(body,under))return;
+      body.resting=false;
     }
+    if(dt<=0)return;
     velocity.y -= 13.8 * dt;
     const speed = velocity.length();
     if (speed < .001) return;
     const unit = velocity.clone().divideScalar(speed);
     const step = speed * dt;
-    const hit = this.trace(mesh.position, unit, step + radius);
+    // The face of the bundle can clip a thin prop or ledge before its centre ray.
+    this.sweepRight.crossVectors(unit,Math.abs(unit.y)<.9?up:forward).normalize();
+    this.sweepUp.crossVectors(this.sweepRight,unit);
+    let hit=this.trace(mesh.position,unit,step+.067,true);
+    let nearest=hit?hit.point.distanceTo(mesh.position):step+.067;
+    for(const tangent of [this.sweepRight,this.sweepUp])for(const side of [-.075,.075]){
+      this.sweepOrigin.copy(mesh.position).addScaledVector(tangent,side);
+      const edge=this.trace(this.sweepOrigin,unit,nearest,true);
+      if(edge){
+        const distance=edge.point.distanceTo(this.sweepOrigin);
+        if(!hit||distance<nearest-1e-6){hit=edge;nearest=distance;}
+      }
+    }
     mesh.rotation.x += body.spin * dt;
     mesh.rotation.z += body.spin * dt * .69;
     if (!hit) {
       mesh.position.addScaledVector(unit, step);
       return;
     }
-    const normalSpeed = velocity.dot(hit.normal);
-    mesh.position.copy(hit.point).addScaledVector(hit.normal, radius + .002);
-    if (normalSpeed < 0) {
-      const rebound = -normalSpeed * .32;
-      velocity.addScaledVector(hit.normal, -normalSpeed).multiplyScalar(hit.normal.y > .5 ? .62 : .82);
-      velocity.addScaledVector(hit.normal, rebound);
-      if (-normalSpeed > 2.5) this.sound.play('bounce', Math.min(.75, -normalSpeed * .075));
-    }
-    body.spin *= .61;
-    if (hit.normal.y > .5 && Math.abs(velocity.y) < .85 && velocity.lengthSq() < 1.7) {
-      body.resting = true;
-      velocity.set(0, 0, 0);
-      mesh.rotation.set(Math.PI / 2, mesh.rotation.y, 0);
-    }
+    if(!this.attachCharge(body,hit))mesh.position.addScaledVector(unit,step);
   }
 
   private impact(point: THREE.Vector3, normal: THREE.Vector3, material: string, count: number) {
@@ -596,9 +667,9 @@ export class Toolbelt {
     if (sound) this.sound.play(sound, volume);
   }
 
-  private explode(position: THREE.Vector3, radius: number, audible = true) {
+  private explode(position: THREE.Vector3, radius: number, audible = true, kind:'rpg'|'tnt'='rpg') {
     this.removed += this.world.damage(position, radius, 1);
-    this.onExplosion?.(position,radius);
+    this.onExplosion?.(position,radius,kind);
     this.flash.position.copy(position);
     this.flash.intensity=32*radius;
     const distance = this.camera.getWorldPosition(new THREE.Vector3()).distanceTo(position);
@@ -677,6 +748,7 @@ export class Toolbelt {
       this.updateCharge(body, dt);
     }
     this.dust.update(dt); this.sparks.update(dt);
+    this.pelletTracers.update(dt);
   }
 
   dispose() {
@@ -689,5 +761,6 @@ export class Toolbelt {
     this.thrown.forEach(body => body.mesh.removeFromParent());
     this.material.dispose(); this.lampGeometry.dispose(); this.lampMaterial.dispose();
     this.dust.dispose(); this.sparks.dispose(); this.sound.dispose();
+    this.pelletTracers.dispose();
   }
 }

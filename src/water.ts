@@ -12,7 +12,7 @@ const MAX_DROPS=440, MAX_SPRAY=180;
 type Outlet={holes:Opening[];x:number;y:number;z:number;vx:number;vy:number;vz:number;rate:number;radius:number;age:number;packetTime:number;pending:number};
 type Drop={x:number;y:number;z:number;vx:number;vy:number;vz:number;volume:number;radius:number;life:number;
   stream?:number; born?:number; width?:number; thick?:number; tx?:number; tz?:number; exitSpeed?:number; contactBed?:number; coherentBody?:boolean};
-type Wave={x:number;y:number;z:number;age:number;size:number;angle:number};
+type Wave={x:number;y:number;z:number;age:number;size:number;angle:number;blast?:boolean};
 type WettedCell=[index:number,volume:number,bed:number,momentumX?:number,momentumZ?:number,displayVolume?:number];
 
 export interface WaterCheckpoint {
@@ -637,6 +637,64 @@ export class WaterTank {
   get hasFlow(){return this.drops.length>0||this.wet.size>0||this.jets.geometry.drawRange.count>0;}
   get shellRadius(){return this.profile.radius;}
 
+  blastPuddle(point:THREE.Vector3,radius:number){
+    if(!this.wet.size||!Number.isFinite(radius)||radius<=0)return;
+    const reach=Math.min(5,radius),heightReach=Math.min(1.8,reach*.47);
+    const first=this.gridIndex(point.x-reach,point.z-reach),last=this.gridIndex(point.x+reach,point.z+reach);
+    const transfers:{to:number;bed:number;mass:number;vx:number;vz:number}[]=[];
+    let closest=Infinity,waveHeight=0;
+    for(let row=Math.floor(first/GRID);row<=Math.floor(last/GRID);row++)for(let col=first%GRID;col<=last%GRID;col++){
+      const i=row*GRID+col,mass=this.pool[i];if(mass<.002)continue;
+      const x=this.gridX(i),z=this.gridZ(i),dx=x-point.x,dz=z-point.z,dist=Math.hypot(dx,dz);
+      const bed=this.bed[i],surface=bed+mass/POOL_AREA;
+      const relativeY=point.y-surface;
+      if(dist>=reach||relativeY>=heightReach||point.y<bed-.12)continue;
+      const pressure=(1-dist/reach)*(1-Math.max(0,relativeY)/heightReach);
+      if(pressure<.035)continue;
+      // A wall that survived the blast also shields the water behind it.
+      const steps=Math.ceil(Math.hypot(dist,relativeY)/CELL);let shielded=false;
+      for(let j=1;j<steps;j++){
+        const f=j/steps;
+        if(this.world.solidAt(point.x+dx*f,point.y+(surface+.04-point.y)*f,point.z+dz*f)){shielded=true;break;}
+      }
+      if(shielded)continue;
+      if(dist<closest){closest=dist;waveHeight=surface;}
+      const nx=dist>.02?dx/dist:0,nz=dist>.02?dz/dist:0;
+      const vx=THREE.MathUtils.clamp(this.momentumX[i]/mass+nx*4.7*pressure,-6,6);
+      const vz=THREE.MathUtils.clamp(this.momentumZ[i]/mass+nz*4.7*pressure,-6,6);
+      let left=mass;
+      if(pressure>.43 && !this.world.solidAt(x,surface+.06,z)){
+        const count=dist<POOL_STEP*.6?4:1,share=mass*.36*pressure/count;
+        for(let j=0;j<count&&this.drops.length<MAX_DROPS;j++){
+          const angle=count===1?Math.atan2(nz,nx):j*Math.PI/2+i*.23;
+          const sx=Math.cos(angle),sz=Math.sin(angle),speed=1.15+3.05*pressure;
+          this.addDrop(x,surface+.045,z,sx*speed,1.1+3.3*pressure,sz*speed,share);
+          left-=share;
+        }
+      }
+      // Carry some of the surface water into the next tile immediately. Stage
+      // deposits so each bit of water receives the impulse once, in any grid order.
+      const radial=Math.abs(nx)+Math.abs(nz),available=left*.42*pressure;
+      for(const [ox,oz] of cardinal){
+        const weight=radial?Math.max(0,(ox*nx+oz*nz)/radial):.25;
+        if(!weight||col+ox<0||col+ox>=GRID||row+oz<0||row+oz>=GRID)continue;
+        const to=i+ox+oz*GRID,px=this.gridX(to),pz=this.gridZ(to),bottom=this.terrain(px,pz,bed);
+        if(!Number.isFinite(bottom)||bottom>surface+.09||bed-bottom>.35||!this.acceptsHeight(to,bottom))continue;
+        if(this.blockedBetween(x,z,px,pz,Math.max(bed,bottom)+.055))continue;
+        const moved=available*weight;left-=moved;
+        transfers.push({to,bed:bottom,mass:moved,vx:vx+ox*.7*pressure,vz:vz+oz*.7*pressure});
+      }
+      this.pool[i]=left;this.momentumX[i]=left*vx;this.momentumZ[i]=left*vz;
+    }
+    for(const t of transfers)this.deposit(t.to,t.bed,t.mass,t.vx,t.vz);
+    if(closest<Infinity&&!this.waves.some(w=>w.blast&&w.age<.14&&Math.hypot(w.x-point.x,w.z-point.z)<.7)){
+      const blastWaves=this.waves.filter(w=>w.blast);
+      if(blastWaves.length>=5)this.waves.splice(this.waves.indexOf(blastWaves[0]),1);
+      if(this.waves.length===48)this.waves.shift();
+      this.waves.push({x:point.x,y:waveHeight,z:point.z,age:0,size:reach*.75,angle:this.elapsed,blast:true});
+    }
+  }
+
 
   /** Fills a reusable vector with local water velocity. Returns surface immersion or jet thickness in metres. */
   sampleFlow(x:number,y:number,z:number,out:THREE.Vector3):number{
@@ -660,10 +718,12 @@ export class WaterTank {
       const w=this.waves[i];w.age+=dt;
       if(w.age>=.95){this.waves.splice(i,1);continue;}
       const size=w.size*(.19+w.age*1.26);
-      for(let n=0;n<8;n++){
-        const a=w.angle+n*.73,x=w.x+Math.cos(a)*size,z=w.z+Math.sin(a)*size*.83;
+      const segments=w.blast?16:8;
+      for(let n=0;n<segments;n++){
+        const a=w.angle+n*(w.blast?Math.PI/8:.73),x=w.x+Math.cos(a)*size,z=w.z+Math.sin(a)*size*(w.blast?1:.83);
         const y=this.surfaceAt(x,z);if(!Number.isFinite(y))continue;
-        const r=.046*Math.min(1,w.age*15)*Math.min(1,(.95-w.age)*4);
+        if(w.blast&&(Math.abs(y-w.y)>.8||this.blockedBetween(w.x,w.z,x,z,Math.max(w.y,y)+.07)))continue;
+        const r=(w.blast ? .072 : .046)*Math.min(1,w.age*15)*Math.min(1,(.95-w.age)*4);
         for(const [dx,dz] of [[-1,-1],[-1,1],[1,1],[-1,-1],[1,1],[1,-1]]){
           const px=x+dx*r,pz=z+dz*r,top=this.surfaceAt(px,pz),wet=Number.isFinite(top),at=vertices++*3;
           this.foamPositions[at]=wet?px:x;this.foamPositions[at+1]=(wet?top:y)+.01;this.foamPositions[at+2]=wet?pz:z;
@@ -747,7 +807,7 @@ export class WaterTank {
     for(const d of [...saved.drops,...saved.spray,...(saved.trailEnds??[])])if(!d||![d.x,d.y,d.z,d.vx,d.vy,d.vz,d.volume,d.radius,d.life].every(Number.isFinite)||
       d.volume<0||d.radius<0||[d.born,d.width,d.thick,d.tx,d.tz,d.exitSpeed,d.contactBed].some(v=>v!==undefined&&!Number.isFinite(v))||
       (d.coherentBody!==undefined&&typeof d.coherentBody!=='boolean')||(d.stream!==undefined&&!Number.isInteger(d.stream)))invalid();
-    for(const w of saved.waves??[])if(!w||![w.x,w.y,w.z,w.age,w.size,w.angle].every(Number.isFinite)||w.size<=0||w.age<0)invalid();
+    for(const w of saved.waves??[])if(!w||![w.x,w.y,w.z,w.age,w.size,w.angle].every(Number.isFinite)||w.size<=0||w.age<0||(w.blast!==undefined&&typeof w.blast!=='boolean'))invalid();
     for(const [i,volume,bed,px=0,pz=0,display=volume] of saved.ground)if(!Number.isInteger(i)||i<0||i>=this.pool.length||!Number.isFinite(volume)||volume<0||display<0||![bed,px,pz,display].every(Number.isFinite))invalid();
     if(profile!==this.profile){this.fill.geometry.dispose();this.fill.geometry=reservoirGeometry(profile);this.profile=profile;}
     this.roofOpen=this.profile.interior.some(([ix,iz])=>!this.world.solidAt(this.cx+(ix+.5)*CELL,9.625,this.cz+(iz+.5)*CELL));

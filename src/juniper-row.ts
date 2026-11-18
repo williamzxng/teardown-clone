@@ -147,7 +147,7 @@ function bakery(box:RoomBox) {
   for(let i=0;i<3;i++)b(.25,2,1.25+i*.75,.75,2.5,1.75+i*.75,i%2?ivory:ochre,'ceramic');
 }
 
-function cottage(box:RoomBox,x:number,z:number,sage:boolean) {
+export function cottage(box:RoomBox,x:number,z:number,sage:boolean) {
   const b=relativeBox(box,x,0,z),w=7.5,d=5,roof=sage?0x526c66:0x59697a;
   const siding=sage?[0x849e87,0x8ba48c,0x829b80]:[0xbc8872,0xc59179,0xc18b72];
   const front:Bay[]=sage?[[.75,2.5,1,2.5],[3,4.5,.25,2.5],[5,6.75,1,2.5]]:[[.75,2.75,1,2.5],[3.25,4.75,.25,2.5],[5.25,6.75,1,2.5]];

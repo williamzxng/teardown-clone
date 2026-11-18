@@ -10,6 +10,8 @@ import { buildSignalStation, labelAndSetStation } from './signal-station';
 import { buildJuniperRow, labelAndSetJuniperRow, paintJuniperRow } from './juniper-row';
 import { buildWestStreet, paintWestStreet } from './west-street';
 import { buildOutskirts } from './outskirts';
+import {coastalBank} from './coastal-bank';
+import {buildSideLanes,paintSideLanes} from './side-lanes';
 
 type Hue = number;
 type Opening = [from: number, to: number, bottom: number, top: number];
@@ -27,6 +29,7 @@ function noise(x: number, z: number) {
 }
 
 export function buildTown(world: VoxelWorld, scene: THREE.Scene, legacyRestore=false) {
+  world.terrain=coastalBank;
   const decoration = new THREE.Group();
   decoration.name = 'Waiver Bay details';
   scene.add(decoration);
@@ -113,6 +116,7 @@ export function buildTown(world: VoxelWorld, scene: THREE.Scene, legacyRestore=f
   buildWorksYard(world,ground);
   paintJuniperRow(ground);
   paintWestStreet(ground);
+  paintSideLanes(ground);
   lettering('WORKS YARD',9.75,3.51,18.506,4.08,.44,'#efe2bb',[9.75,3.51,18.38]);
   const streetGeometry = new THREE.BufferGeometry();
   streetGeometry.setAttribute('position',new THREE.Float32BufferAttribute(groundVertices,3));
@@ -705,6 +709,7 @@ export function buildTown(world: VoxelWorld, scene: THREE.Scene, legacyRestore=f
   buildJuniperRow(world);
   labelAndSetJuniperRow(lettering,place);
   buildWestStreet(world);
+  buildSideLanes(world);
   const props=new BreakableProps(world,scene,settings);
   return {
     bell,
@@ -713,6 +718,7 @@ export function buildTown(world: VoxelWorld, scene: THREE.Scene, legacyRestore=f
     restoreDistrict,
     restoreJuniperRow:()=>buildJuniperRow(world,true),
     restoreWestStreet:()=>buildWestStreet(world,true),
+    restoreSideLanes:()=>buildSideLanes(world,true),
     getBellState:()=>({y:bell.y,speed:bellSpeed}),
     setBellState(state:{y:number;speed:number}) {
       bell.y=state.y;bellSpeed=state.speed;bellObj.position.copy(bell);

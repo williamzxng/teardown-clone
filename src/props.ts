@@ -1,7 +1,7 @@
 import * as THREE from 'three';
 import {makePropModels, type PropKind} from './prop-models';
 import type {ConstructionTruck} from './truck';
-import type {Impact, VoxelWorld} from './voxel';
+import type {Impact, RayHit, VoxelWorld} from './voxel';
 
 export interface Setting {x:number; z:number; base:number; items:PropKind[]; yaw?:number}
 type Triple = [number,number,number];
@@ -64,10 +64,15 @@ export class BreakableProps {
     this.transform.updateMatrix();
     batch.mesh.setMatrixAt(b.slot,this.transform.matrix);batch.mesh.instanceMatrix.needsUpdate=true;
   }
-  raycast(origin:THREE.Vector3,dir:THREE.Vector3,max:number){
+  attachmentFrame(index:number,out:THREE.Matrix4){
+    const b=this.bodies[index];if(!b||b.broken)return false;
+    out.makeRotationFromEuler(b.rotation).setPosition(b.position);return true;
+  }
+  raycast(origin:THREE.Vector3,dir:THREE.Vector3,max:number,identify=false){
     this.ray.set(origin,dir);this.ray.far=max;
-    let result=null;
-    for(const b of this.bodies){
+    let result:RayHit|null=null;
+    for(let i=0;i<this.bodies.length;i++){
+      const b=this.bodies[i];
       if(b.broken)continue;
       const model=this.models[b.kind];
       if(this.ray.ray.distanceSqToPoint(b.position)>model.half.lengthSq())continue;
@@ -78,6 +83,7 @@ export class BreakableProps {
       if(hit?.face){
         this.ray.far=hit.distance;
         result={point:hit.point,normal:hit.face.normal.clone().transformDirection(proxy.matrixWorld),material:model.material};
+        if(identify)result.target={kind:'prop',index:i};
       }
     }
     return result;
@@ -167,27 +173,38 @@ export class BreakableProps {
     b.spin.y+=(THREE.MathUtils.clamp(this.current.x*.31-this.current.z*.22,-2,2)-b.spin.y)*coupling;
     return sheet&&!jet;
   }
+  private verticalRadius(b:Body){
+    const half=this.models[b.kind].half;
+    if(b.rotation.x===0&&b.rotation.z===0)return half.y;
+    const m=this.transform.matrix.makeRotationFromEuler(b.rotation).elements;
+    return Math.abs(m[1])*half.x+Math.abs(m[5])*half.y+Math.abs(m[9])*half.z;
+  }
   private move(b:Body,dt:number,afloat:boolean){
-    const p=b.position,v=b.velocity,half=this.models[b.kind].half,bottom=p.y-half.y;
+    const p=b.position,v=b.velocity,model=this.models[b.kind],bottom=p.y-this.verticalRadius(b);
     if(!afloat)v.y=Math.max(-20,v.y-12*dt);
     const x=p.x+v.x*dt,z=p.z+v.z*dt;
     if(this.world.solidAt(x,p.y,p.z))v.x*=-.35;else p.x=x;
     if(this.world.solidAt(p.x,p.y,z))v.z*=-.35;else p.z=z;
-    const next=bottom+v.y*dt;
-    const floor=v.y<0?this.restingHeight(b,p.x,p.z,bottom+.02,next-.012):0;
-    if(v.y<0 && next<=floor+.001){
-      p.y=floor+half.y;
-      if(this.models[b.kind].material==='ceramic' && v.y< -3.45){this.fracture(b,v);return;}
-      const rebound=-v.y*(b.kind==='mug'?.22:.1);
-      v.y=rebound>.5?rebound:0;
-      const grip=Math.exp(-9*dt);v.x*=grip;v.z*=grip;b.spin.multiplyScalar(grip);
-      b.rotation.x*=grip;b.rotation.z*=grip;
-      if(v.lengthSq()<.055){
-        v.set(0,0,0);b.spin.set(0,0,0);b.rotation.x=b.rotation.z=0;b.asleep=true;
-      }
-    }else if(v.y>0&&this.world.solidAt(p.x,p.y+half.y+v.y*dt,p.z))v.y*=-.25;
-    else p.y+=v.y*dt;
     b.rotation.x+=b.spin.x*dt;b.rotation.y+=b.spin.y*dt;b.rotation.z+=b.spin.z*dt;
+    const height=this.verticalRadius(b),next=p.y+v.y*dt-height;
+    const floor=v.y<=0||next<bottom?this.restingHeight(b,p.x,p.z,Math.max(bottom,next)+.02,Math.min(bottom,next)-.012):0;
+    if(next<floor||(v.y<=0&&Math.min(next,bottom)<=floor+.001)){
+      p.y=floor+height;
+      if(model.material==='ceramic'&&v.y< -3.45){this.fracture(b,v);return;}
+      if(v.y<0){const rebound=-v.y*(b.kind==='mug'?.22:.1);v.y=rebound>.5?rebound:0;}
+      const grip=Math.exp(-9*dt);v.x*=grip;v.z*=grip;b.spin.y*=grip;
+      // Rock about the contacting edge toward the nearest face, including upside down.
+      const tiltX=b.rotation.x-Math.PI*Math.round(b.rotation.x/Math.PI);
+      const tiltZ=b.rotation.z-Math.PI*Math.round(b.rotation.z/Math.PI);
+      const angularDrag=Math.exp(-dt*(model.material==='ceramic'?6.6:8.5));
+      b.spin.x=(b.spin.x-tiltX*74*dt)*angularDrag;
+      b.spin.z=(b.spin.z-tiltZ*74*dt)*angularDrag;
+      if(v.lengthSq()<.0025&&b.spin.lengthSq()<.004&&Math.abs(tiltX)+Math.abs(tiltZ)<.006){
+        v.set(0,0,0);b.spin.set(0,0,0);b.rotation.x-=tiltX;b.rotation.z-=tiltZ;
+        p.y=floor+model.half.y;b.asleep=true;
+      }
+    }else if(v.y>0&&this.world.solidAt(p.x,p.y+height+v.y*dt,p.z))v.y*=-.25;
+    else p.y+=v.y*dt;
   }
   update(dt:number){
     this.supportTimer-=dt;

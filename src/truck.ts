@@ -269,6 +269,9 @@ export class ConstructionTruck {
   private readonly chassis=new THREE.Group();
   private readonly front=new THREE.Group();
   private readonly wheels:THREE.Mesh[]=[];
+  private readonly chargeSurfaces:THREE.Mesh[]=[];
+  private readonly chargeRay=new THREE.Raycaster();
+  private readonly chargeHits:THREE.Intersection[]=[];
   private readonly material=new THREE.MeshLambertMaterial({vertexColors:true});
   private readonly operator=seatedOperator(this.material);
   private readonly glass=new THREE.MeshPhongMaterial({vertexColors:true,transparent:true,opacity:.26,shininess:74,depthWrite:false,side:THREE.DoubleSide,forceSinglePass:true});
@@ -308,6 +311,7 @@ export class ConstructionTruck {
     this.operator.visible=false;
     this.geometries=[cab.geometry,panes.geometry,arms.geometry,tire.geometry,this.operator.geometry];
     this.chassis.add(cab,panes,this.operator,this.front);this.front.add(arms);
+    this.chargeSurfaces.push(cab,panes,arms);
     this.tireLocations.forEach(([x,z],i)=>{
       const wheel=i===0?tire:tire.clone();wheel.position.set(x,tireRadius,z);
       (z<0?this.front:this.chassis).add(wheel);this.wheels.push(wheel);
@@ -323,7 +327,21 @@ export class ConstructionTruck {
       }
       this.probes.push([width,.46,z],[-width,.46,z]);
     }
+    this.chargeSurfaces.push(...this.wheels);
     scene.add(this.chassis);this.pose();
+  }
+  chargeHit(origin:THREE.Vector3,dir:THREE.Vector3,max:number){
+    if(origin.distanceToSquared(this.position)>(max+4)**2)return null;
+    this.chassis.updateWorldMatrix(true,true);
+    this.chargeRay.set(origin,dir);this.chargeRay.far=max;this.chargeHits.length=0;
+    const hit=this.chargeRay.intersectObjects(this.chargeSurfaces,false,this.chargeHits)[0];
+    if(!hit?.face)return null;
+    const part=this.chargeSurfaces.indexOf(hit.object as THREE.Mesh);
+    return {point:hit.point,normal:hit.face.normal.clone().transformDirection(hit.object.matrixWorld),material:part===1?'glass':'metal',target:{kind:'vehicle' as const,part}};
+  }
+  chargeFrame(part:number,out:THREE.Matrix4){
+    const mesh=this.chargeSurfaces[part];if(!mesh)return false;
+    mesh.updateWorldMatrix(true,false);out.copy(mesh.matrixWorld);return true;
   }
   private localPoint(x:number,y:number,z:number,out:THREE.Vector3) {
     const s=Math.sin(this.facing),c=Math.cos(this.facing);
@@ -457,8 +475,8 @@ export class ConstructionTruck {
     }else this.speed=moveToward(this.speed,0,dt*(this.driving?2.55:9));
     const yaw=this.facing-this.speed*this.turn*dt*.46/(1+Math.abs(this.speed)*.052)+this.yawKick*dt;
     this.yawKick*=Math.exp(-dt*5.8);this.impactLean*=Math.exp(-dt*6.5);
-    const px=clamp(this.position.x-Math.sin(yaw)*this.speed*dt+this.pushX*dt,-46,46);
-    const pz=clamp(this.position.z-Math.cos(yaw)*this.speed*dt+this.pushZ*dt,-56,46);
+    const px=this.position.x-Math.sin(yaw)*this.speed*dt+this.pushX*dt;
+    const pz=this.position.z-Math.cos(yaw)*this.speed*dt+this.pushZ*dt;
     this.pushX*=Math.exp(-dt*4);this.pushZ*=Math.exp(-dt*4);
     if(Math.abs(px-this.position.x)+Math.abs(pz-this.position.z)+Math.abs(yaw-this.facing)<.00003)return;
     if(this.contactAt(px,pz,yaw)){

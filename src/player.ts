@@ -66,8 +66,8 @@ export class Player {
     return false
   }
   private horizontal(dx:number,dz:number){
-    const x=Math.max(-49,Math.min(49,this.feet.x+dx))
-    const z=Math.max(-62,Math.min(49,this.feet.z+dz))
+    const x=this.feet.x+dx
+    const z=this.feet.z+dz
     if(!this.overlaps(x,this.feet.y,z)) this.feet.set(x,this.feet.y,z)
     else if(this.grounded && !this.overlaps(x,this.feet.y+.26,z)) this.feet.set(x,this.feet.y+.26,z)
   }

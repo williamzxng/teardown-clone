@@ -70,8 +70,8 @@ function bayWindow(b:RoomBox,x:number,z:number,w:number){
   b(x-.25,2.75,z-.25,x+w+.25,3,z+1,blueRoof[0],'metal');b(x+.25,2.75,z+1,x+w-.25,3,z+1.75,blueRoof[0],'metal');
   b(x,3,z-.25,x+w,3.25,z+1,blueRoof[1],'metal');
 }
-function veranda(box:RoomBox){
-  const b=frontage(box,-47.25,7.25),w=9.5,d=6.75;
+export function veranda(b:RoomBox){
+  const w=9.5,d=6.75;
   shell(b,w,d,3.25,[[.75,3.75,1,2.5],[5,7,.25,2.75],[7.5,9,1,2.5]],[[1,2.75,1,2.5],[5.25,7.5,1,2.5]],[[1.5,3.5,1,2.5]],[0xcbad80,0xd6bb8c,0xd0b285],'wood');
   // Main ridge runs across the lot; a short crossing gable caps the projecting bay.
   gable(side(b),-.5,d+.5,-.5,w+.5,3.25,greenRoof,0xc3a77a);
@@ -91,8 +91,8 @@ function veranda(box:RoomBox){
   b(6.50,1.25,1.75,7,1.50,2.25,cream,'ceramic');b(7.50,1.25,2,8,1.5,2.5,indigo,'ceramic');
 }
 
-function gables(box:RoomBox){
-  const b=frontage(box,-47,-12.5),w=8.5,d=7.5;
+export function gables(b:RoomBox){
+  const w=8.5,d=7.5;
   shell(b,w,d,4.75,[[.75,2.75,1,2.75],[3.25,5,.25,2.75],[5.75,7.75,1,2.75]],[[.75,2.75,3.25,4.75],[3.5,5.25,1.25,2.75]],[[1,2.75,3.25,4.75],[4,6.25,1.25,2.75]],[0x9d7861,0xa68266,0x9d735b],'wood');
   gable(b,-.50,w+.50,-.5,d+.5,4.75,tileRoof,0xd2bd94);chimney(b,.75,1,4.75,6.50);
   for(const x of [0,3,5.25,8.25])b(x,.25,7.25,x+.25,4.75,7.75,0x695b4b,'wood');
@@ -113,8 +113,8 @@ function gables(box:RoomBox){
   for(let i=0;i<4;i++)b(.25,.25+i*.25,.75,2.5,.5+i*.25,1.25,i%2?timber:0xa57b54,'wood');
 }
 
-function terrace(box:RoomBox){
-  const b=frontage(box,-46.75,-34.25),w=11.5,d=6.5;
+export function terrace(b:RoomBox){
+  const w=11.5,d=6.5;
   shell(b,w,d,3.25,[[.5,2.25,.25,2.75],[2.75,5.25,1,2.5],[6.25,8.75,1,2.5],[9.25,11,.25,2.75]],[[1,3,1,2.50],[4.0,5.50,1,2.50],[7,8.75,1,2.50]],[[1,3,1,2.50]],[0xa66a55,0xae7058,0xb4785d,0xa86850],'brick');
   b(5.5,.25,0,5.75,3.25,d,0xd3c1a0,'plaster');
   // Two linked workers' houses: projecting square bays, twin street-facing gables,
@@ -187,5 +187,8 @@ export function paintWestStreet(g:Ground){
 
 export function buildWestStreet(world:VoxelWorld,keepExisting=false){
   const group=districtGroups(world,keepExisting);
-  veranda(group('west-veranda'));gables(group('west-gables'));terrace(group('west-terrace'));gardens(group('west-gardens'));
+  veranda(frontage(group('west-veranda'),-47.25,7.25));
+  gables(frontage(group('west-gables'),-47,-12.5));
+  terrace(frontage(group('west-terrace'),-46.75,-34.25));
+  gardens(group('west-gardens'));
 }

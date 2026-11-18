@@ -15,7 +15,7 @@ const canvas=el<HTMLCanvasElement>('world')
 type Mode='title'|'playing'|'paused'
 type Town=ReturnType<typeof buildTown>
 type GameCheckpoint={
-  version:1|2|3|4|5|6
+  version:1|2|3|4|5|6|7
   world:ReturnType<VoxelWorld['captureCheckpoint']>
   water:ReturnType<Town['water']['captureCheckpoint']>
   bell:ReturnType<Town['getBellState']>
@@ -119,8 +119,11 @@ function launch(){
     truck.setMuted(muted)
     truck.setPaused(mode!=='playing')
     player=new Player(camera,world,(x,y,z)=>truck.containsPoint(x,y,z))
-    belt=new Toolbelt(scene,camera,world)
-    belt.onExplosion=(point,radius)=>truck.reactToBlast(point,radius)
+    belt=new Toolbelt(scene,camera,world,truck)
+    belt.onExplosion=(point,radius,kind)=>{
+      truck.reactToBlast(point,radius)
+      if(kind==='tnt')town.water.blastPuddle(point,radius)
+    }
     belt.setMuted(muted||mode!=='playing')
     approved=false
     select(0)
@@ -195,20 +198,21 @@ function launch(){
     el<HTMLButtonElement>('quick-load').disabled=!hasSave||checkpointBusy
   }
   function capture():GameCheckpoint{
-    return {version:6,world:world.captureCheckpoint(),water:town.water.captureCheckpoint(),bell:town.getBellState(),props:town.props.saveState(),
+    return {version:7,world:world.captureCheckpoint(),water:town.water.captureCheckpoint(),bell:town.getBellState(),props:town.props.saveState(),
       truck:truck.saveState(),player:player.saveState(),equipment:belt.saveState(),approved,selected}
   }
   function applyCheckpoint(data:GameCheckpoint){
     const seven=[ToolSlot.Sledgehammer,ToolSlot.Shotgun,ToolSlot.RPG,ToolSlot.TNT,ToolSlot.Sledgehammer,ToolSlot.Sledgehammer,ToolSlot.Sledgehammer]
     const five=[ToolSlot.Sledgehammer,ToolSlot.Sledgehammer,ToolSlot.Shotgun,ToolSlot.RPG,ToolSlot.TNT]
     const slot=data.version===1?seven[data.selected]:data.version<4?five[data.selected]:data.selected
-    if(![1,2,3,4,5,6].includes(data.version)||!Number.isInteger(slot)||!toolNames[slot])throw Error('Unknown checkpoint')
+    if(![1,2,3,4,5,6,7].includes(data.version)||!Number.isInteger(slot)||!toolNames[slot])throw Error('Unknown checkpoint')
     setUpTown(data.version<3)
     const retiredGroups=data.version===4?new Set(['north-ferry-hall','north-ferry-quay','north-ferry-vessel']):undefined
     world.restoreCheckpoint(data.world,retiredGroups)
     if(data.version<3)town.restoreDistrict()
     if(data.version<5)town.restoreJuniperRow()
-    if(data.version<6){town.restoreWestStreet();world.flush()}
+    if(data.version<6)town.restoreWestStreet()
+    if(data.version<7){town.restoreSideLanes();world.flush()}
     town.water.restoreCheckpoint(data.water)
     if(data.version===4){
       // The first 93 props belong to the original town. The final six were on the ferry.
@@ -221,8 +225,8 @@ function launch(){
     town.update(0)
     player.restoreState(data.player)
     select(slot)
-    belt.restoreState(data.equipment)
     truck.restoreState(data.truck)
+    belt.restoreState(data.equipment)
     if(data.version<5){
       // The old quay and the new shops share a footprint. Only move a blocked occupant.
       const atQuay=(p:THREE.Vector3)=>p.z< -38&&p.x> -33&&p.x<16
@@ -513,6 +517,7 @@ function launch(){
         world.update(step)
         if(Math.abs(truck.speed)>.65)town.props.hitByVehicle(truck)
         town.update(step)
+        belt.syncAttachments()
       }
       if(truck.driving){
         const speed=Math.round(Math.abs(truck.speed)*3.6)
