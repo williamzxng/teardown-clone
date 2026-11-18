@@ -11,7 +11,21 @@ export class Player {
   vertical=0
   grounded=false
   moving=false
-  constructor(private camera:PerspectiveCamera,private world:VoxelWorld){this.reset()}
+  constructor(private camera:PerspectiveCamera,private world:VoxelWorld,private vehicleSolid?:(x:number,y:number,z:number)=>boolean){this.reset()}
+  saveState(){
+    return {feet:this.feet.toArray(),yaw:this.yaw,pitch:this.pitch,vertical:this.vertical,grounded:this.grounded}
+  }
+  restoreState(data:ReturnType<Player['saveState']>){
+    if(!Array.isArray(data.feet)||data.feet.length!==3||![...data.feet,data.yaw,data.pitch,data.vertical].every(Number.isFinite))throw Error('Invalid player checkpoint')
+    this.feet.fromArray(data.feet);this.yaw=data.yaw;this.pitch=data.pitch
+    this.vertical=data.vertical;this.grounded=data.grounded;this.moving=false
+    this.applyView()
+  }
+  standAt(feet:Vector3,yaw:number){
+    this.feet.copy(feet);this.yaw=yaw;this.pitch=0
+    this.vertical=0;this.grounded=false;this.moving=false
+    this.applyView()
+  }
   reset(){
     this.feet.set(-1.4,.34,3)
     this.yaw=Math.atan2(6.1,6.15)
@@ -37,9 +51,9 @@ export class Player {
     for(const dx of [-playerRadius,playerRadius]){
       for(const dz of [-playerRadius,playerRadius]){
         for(let dy=.025;dy<playerHeight;dy+=.23){
-          if(this.world.solidAt(x+dx,y+dy,z+dz)) return true
+          if(this.world.solidAt(x+dx,y+dy,z+dz)||this.vehicleSolid?.(x+dx,y+dy,z+dz)) return true
         }
-        if(this.world.solidAt(x+dx,y+playerHeight-.01,z+dz)) return true
+        if(this.world.solidAt(x+dx,y+playerHeight-.01,z+dz)||this.vehicleSolid?.(x+dx,y+playerHeight-.01,z+dz)) return true
       }
     }
     return false

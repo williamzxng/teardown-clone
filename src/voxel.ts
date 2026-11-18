@@ -52,10 +52,34 @@ interface Fragment {
   bin: number | null;
 }
 
+interface CellSnapshot { keys: Float64Array; surfaces: Uint32Array; }
+interface FragmentSnapshot {
+  position: Triple; velocity: Triple; size: Triple; rotation: Triple; spin: Triple; tint: Triple;
+  bounces: number; support: number | null; asleep: boolean;
+}
+interface RubbleSnapshot { next: number; slots: FragmentSnapshot[]; }
+interface SectionSnapshot {
+  cells: CellSnapshot; origin: Triple; position: Triple; rotation: Triple;
+  velocity: Triple; spin: Triple; probes: Triple[];
+}
+export interface WorldCheckpoint {
+  version: 1;
+  cells: CellSnapshot;
+  palette: { hex: number; kind: MaterialKind; group: string }[];
+  foundations: [string, number][];
+  supportSeeds: [string, Float64Array][];
+  falling: SectionSnapshot[];
+  rubble: RubbleSnapshot;
+  rubbleGroup: number;
+}
+
+const xyz = (v: THREE.Vector3 | THREE.Euler): Triple => [v.x, v.y, v.z];
+const triple = (v: unknown): v is Triple => Array.isArray(v) && v.length === 3 && v.every(Number.isFinite);
+
 // Full-sized masonry, broken boards, sheet metal and shards share a chipped-corner silhouette.
 const fragmentDimensions: Record<MaterialKind, Triple> = {
-  brick: [.48,.19,.25], wood: [.79,.105,.22], glass: [.34,.035,.18], metal: [.56,.072,.32],
-  plaster: [.38,.105,.24], stone: [.4,.27,.34], foliage: [.31,.15,.28],
+  brick: [.57,.22,.29], wood: [.95,.13,.26], glass: [.39,.043,.21], metal: [.67,.09,.37],
+  plaster: [.45,.13,.28], stone: [.49,.32,.40], foliage: [.34,.17,.30],
 };
 
 function fragmentGeometry() {
@@ -226,6 +250,39 @@ class RubbleField {
       this.matrix(p);
     }
     this.mesh.instanceMatrix.needsUpdate=true;
+  }
+
+  captureCheckpoint(): RubbleSnapshot {
+    return {
+      next: this.nextSlot,
+      slots: this.slots.map(p => {
+        this.mesh.getColorAt(p.slot, this.shade);
+        return {
+          position: xyz(p.position), velocity: xyz(p.velocity), size: xyz(p.size), rotation: xyz(p.rotation),
+          spin: xyz(p.spin), tint: [this.shade.r, this.shade.g, this.shade.b], bounces: p.bounces,
+          support: p.support, asleep: p.bin !== null,
+        };
+      }),
+    };
+  }
+
+  restoreCheckpoint(saved: RubbleSnapshot) {
+    this.slots.length=0;this.moving.clear();this.bins.clear();this.supports.clear();
+    this.nextSlot=saved.next;
+    saved.slots.forEach((f,slot) => {
+      const p:Fragment={slot,position:new THREE.Vector3(...f.position),velocity:new THREE.Vector3(...f.velocity),
+        size:new THREE.Vector3(...f.size),rotation:new THREE.Euler(...f.rotation,'YXZ'),spin:new THREE.Vector3(...f.spin),
+        bounces:f.bounces,support:f.support,bin:f.asleep?binAt(f.position[0],f.position[2]):null};
+      this.slots.push(p);
+      if(p.bin===null)this.moving.add(p);
+      else {
+        this.index(this.bins,p.bin,p);
+        if(p.support!==null)this.index(this.supports,p.support,p);
+      }
+      this.matrix(p);this.mesh.setColorAt(slot,this.shade.setRGB(...f.tint));
+    });
+    this.mesh.count=this.slots.length;this.mesh.instanceMatrix.needsUpdate=true;
+    if(this.mesh.instanceColor)this.mesh.instanceColor.needsUpdate=true;
   }
 
   dispose() {
@@ -399,7 +456,7 @@ export class VoxelWorld {
     let removed = 0;
     const chipCandidates: { k: number; surface: Surface }[] = [];
     const blast=radius>=1;
-    const chipCount=blast?Math.min(140,Math.ceil(30+radius*27)):Math.max(2,Math.ceil(6*radius));
+    const chipCount=blast?Math.min(165,Math.ceil(32+radius*30)):Math.max(2,Math.ceil(6*radius));
     const normal=new THREE.Vector3();
     for(const axis of ['x','y','z'] as const){
       this.temp.copy(center);this.temp[axis]-=.14;
@@ -528,6 +585,93 @@ export class VoxelWorld {
     }
     this.fragments.update(dt);
     if (this.dirty.size) this.flush();
+  }
+
+  captureCheckpoint(): WorldCheckpoint {
+    const palette: WorldCheckpoint['palette'] = [];
+    const indices = new Map<Surface, number>();
+    const encode = (cells: Map<number, Surface>): CellSnapshot => {
+      const keys = new Float64Array(cells.size), surfaces = new Uint32Array(cells.size);
+      let i = 0;
+      for (const [key, surface] of cells) {
+        let index = indices.get(surface);
+        if (index === undefined) {
+          index = palette.length;
+          palette.push({ hex: surface.color.getHex(), kind: surface.material, group: surface.group });
+          indices.set(surface, index);
+        }
+        keys[i] = key; surfaces[i++] = index;
+      }
+      return { keys, surfaces };
+    };
+    const cells = encode(this.cells);
+    const falling = this.falling.map(p => ({
+      cells: encode(p.cells), origin: xyz(p.origin), position: xyz(p.mesh.position), rotation: xyz(p.mesh.rotation),
+      velocity: xyz(p.velocity), spin: xyz(p.spin), probes: p.probes.map(xyz),
+    }));
+    const groups = new Set(palette.map(s => s.group));
+    return {
+      version: 1, cells, palette, falling, rubble: this.fragments.captureCheckpoint(), rubbleGroup: this.rubbleGroup,
+      foundations: [...this.foundations].filter(([name]) => groups.has(name)),
+      supportSeeds: [...this.supportSeeds].map(([name, seeds]) => [name, Float64Array.from(seeds)]),
+    };
+  }
+
+  restoreCheckpoint(saved: WorldCheckpoint): void {
+    // Decode first: an incomplete or incompatible record cannot partly replace the live voxel world.
+    const invalid = () => { throw new Error('The voxel checkpoint is incompatible or damaged.'); };
+    if (saved?.version !== 1 || !Array.isArray(saved.palette) || saved.palette.length > 500_000 ||
+      !Array.isArray(saved.falling) || !Array.isArray(saved.foundations) || !Array.isArray(saved.supportSeeds) ||
+      !Number.isSafeInteger(saved.rubbleGroup) || saved.rubbleGroup < 0) invalid();
+    const palette: Surface[] = saved.palette.map(s => {
+      if (!s || !Object.hasOwn(toughness,s.kind) || typeof s.group !== 'string' || s.group.length > 512 ||
+          !Number.isInteger(s.hex) || s.hex < 0 || s.hex > 0xffffff) invalid();
+      return { color: new THREE.Color(s.hex), material: s.kind, group: s.group };
+    });
+    let count = 0;
+    const validKey = (key:number) => Number.isSafeInteger(key) && key >= 0 && key < Z_STEP*Y_STEP;
+    const decode = (cells: CellSnapshot) => {
+      if (!(cells?.keys instanceof Float64Array) || !(cells.surfaces instanceof Uint32Array) ||
+          cells.keys.length !== cells.surfaces.length || (count += cells.keys.length) > 500_000) invalid();
+      const result = new Map<number,Surface>();
+      for (let i=0;i<cells.keys.length;i++) {
+        if (!validKey(cells.keys[i]) || cells.surfaces[i]>=palette.length) invalid();
+        result.set(cells.keys[i],palette[cells.surfaces[i]]);
+      }
+      return result;
+    };
+    const cells=decode(saved.cells);
+    const sections=saved.falling.map(p => {
+      if (!p || ![p.origin,p.position,p.rotation,p.velocity,p.spin].every(triple) || !Array.isArray(p.probes) ||
+          p.probes.length > 32 || !p.probes.every(triple)) invalid();
+      return { snapshot:p, cells:decode(p.cells) };
+    });
+    for(const [name,base] of saved.foundations)if(typeof name!=='string'||!Number.isSafeInteger(base))invalid();
+    for(const [name,seeds] of saved.supportSeeds)if(typeof name!=='string'||!(seeds instanceof Float64Array)||!seeds.every(validKey))invalid();
+    const rubble=saved.rubble;
+    if(!rubble || !Array.isArray(rubble.slots) || rubble.slots.length>FRAGMENT_LIMIT || !Number.isInteger(rubble.next) ||
+      rubble.next<0 || rubble.next>=FRAGMENT_LIMIT || (rubble.slots.length<FRAGMENT_LIMIT && rubble.next!==rubble.slots.length))invalid();
+    for(const f of rubble.slots)if(!f || ![f.position,f.velocity,f.size,f.rotation,f.spin,f.tint].every(triple) ||
+      !Number.isInteger(f.bounces) || typeof f.asleep!=='boolean' || (f.support!==null && !Number.isSafeInteger(f.support)))invalid();
+
+    for(const chunk of this.chunks.values())if(chunk.mesh){chunk.mesh.removeFromParent();chunk.mesh.geometry.dispose();}
+    for(const p of this.falling){p.mesh.removeFromParent();p.mesh.geometry.dispose();}
+    this.chunks.clear();this.cells.clear();this.dirty.clear();this.surfaces.clear();this.falling.length=0;
+    this.foundations.clear();this.supportSeeds.clear();this.rubbleGroup=saved.rubbleGroup;
+    for(const s of palette)this.surfaces.set(`${s.color.getHex()}/${s.material}/${s.group}`,s);
+    for(const [name,base] of saved.foundations)this.foundations.set(name,base);
+    for(const [name,seeds] of saved.supportSeeds)this.supportSeeds.set(name,new Set(seeds));
+    for(const [key,surface] of cells)this.write(xOf(key),yOf(key),zOf(key),surface);
+    for(const {snapshot:p,cells:cluster} of sections){
+      const origin=new THREE.Vector3(...p.origin);
+      const mesh=new THREE.Mesh(this.meshGeometry(cluster.keys(),cluster,origin),this.materials);
+      mesh.name='Detached voxel section';mesh.castShadow=mesh.receiveShadow=true;
+      mesh.position.set(...p.position);mesh.rotation.set(...p.rotation);
+      this.scene.add(mesh);
+      this.falling.push({mesh,cells:cluster,origin,velocity:new THREE.Vector3(...p.velocity),spin:new THREE.Vector3(...p.spin),probes:p.probes.map(v=>new THREE.Vector3(...v))});
+    }
+    this.fragments.restoreCheckpoint(rubble);
+    this.flush();
   }
 
   dispose(): void {

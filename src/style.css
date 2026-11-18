@@ -79,6 +79,32 @@ dialog::backdrop{background:#101a19a8;backdrop-filter:blur(4px)}
 h2{font-size:47px;line-height:1.1;margin:5px 0 17px}
 dl{margin:0 0 22px}dl div{border-top:1px solid #b6c5ac29;display:flex;justify-content:space-between;align-items:center;padding:8px 0;gap:12px;font:400 12px var(--mono)}dt{color:#f2f3e7}dd{margin:0;color:#e3cd8f;text-align:right}
 #touch-game{display:none}
+.checkpoint-actions{display:flex;align-items:center;gap:8px;margin-top:8px}
+.checkpoint-actions .manual-btn{height:34px;padding:0 12px;font-size:11px}
+.checkpoint-actions .manual-btn:disabled{cursor:default;opacity:.45}
+kbd{font:500 10px var(--mono);border:1px solid #c8cdb54d;padding:2px 4px;border-radius:2px}
+#guide{max-height:88dvh;overflow:auto}
+#loader-marker{position:absolute;pointer-events:none;display:flex;align-items:center;gap:5px;padding:3px 6px;background:#1e2822d9;border:1px solid #fbd4689e;border-radius:3px;color:var(--yellow);font:500 9px var(--mono);transform:translate(-50%,-100%)}
+#loader-marker svg{width:14px;height:14px;stroke:currentColor;fill:none;stroke-width:1.7}
+body:not([data-state=playing]) #loader-marker,#driver-hud,#driver-keys,[data-action=brake]{display:none}
+body[data-state=playing][data-driving=true] .loadout,body[data-state=playing][data-driving=true] #crosshair,body[data-driving=true] [data-action=fire],body[data-driving=true] [data-action=jump],body[data-driving=true] [data-action=detonate]{display:none}
+body[data-state=playing][data-driving=true] #driver-hud{display:block;position:absolute;bottom:var(--edge);left:var(--edge);min-width:128px;padding:10px 14px 9px;background:#1c2422e8;border-left:3px solid var(--yellow);pointer-events:none}
+.vehicle-name{font:500 9px var(--mono);letter-spacing:1.25px;color:var(--yellow)}
+.speed{display:flex;align-items:baseline;gap:5px;font:500 10px var(--mono)}
+.speed b{font:700 38px/.98 var(--display);font-variant-numeric:tabular-nums}
+.speed i{margin-left:auto;align-self:center;padding:1px 4px;color:var(--yellow);font-style:normal;border:1px solid #e5bd524f}
+body[data-state=playing][data-driving=true] #driver-keys{display:flex;position:absolute;bottom:var(--edge);right:var(--edge);align-items:center;gap:7px;padding:8px 11px;background:#19231ee0;border-radius:2px;font:500 10px var(--mono);pointer-events:none}
+body[data-driving=true] [data-action=brake]{display:inline-block}
+body[data-state=paused][data-driving=true] .loadout{display:none}
+@media (max-height:600px) and (orientation:landscape){
+  body[data-state=paused] .loadout{display:none}
+}
+@media(pointer:coarse){
+  body[data-state=playing][data-driving=true] #driver-keys{display:none}
+  body[data-state=playing][data-driving=true] #driver-hud{bottom:auto;top:76px;left:auto;right:var(--edge);min-width:96px;padding:5px 8px}
+  .speed b{font-size:28px}
+  .checkpoint-actions kbd{display:none}
+}
 @media (min-width:1500px){.launch p{font-size:16px}}
 @media (max-width:800px){.loadout{bottom:75px}.launch{bottom:105px}.slot{width:48px;height:49px}.loadout-label{font-size:8px}.launch p{font-size:12px;max-width:330px}.agency b{font-size:21px}.agency-mark{width:31px}.agency{gap:8px}}
 @media (max-width:620px) and (orientation:portrait){.launch{bottom:205px;max-width:93%}.loadout{left:var(--edge);right:auto;bottom:67px}.slot{width:58px;height:51px}#equipped{text-align:left}.loadout-label{margin-bottom:6px}.mode-tag{padding:0 8px;font-size:8px;gap:5px}.top-actions{gap:4px}.foot{font-size:7px;letter-spacing:1px}.version{display:none}.agency span{font-size:7px}.manual-btn,.yellow-btn{height:43px}.job{top:71px}h1{font-size:clamp(63px,15.8vw,92px)}}

@@ -4,11 +4,25 @@ import {VoxelWorld} from './voxel'
 import {buildTown} from './town'
 import {Toolbelt} from './tools'
 import {Player} from './player'
+import {ConstructionTruck} from './truck'
+import {CheckpointStore} from './checkpoint'
 import {icon, mountInventory, markEquipped, toolNames} from './interface'
 
 const el=<T extends HTMLElement=HTMLElement>(id:string)=>document.getElementById(id) as T
 const canvas=el<HTMLCanvasElement>('world')
 type Mode='title'|'playing'|'paused'
+type Town=ReturnType<typeof buildTown>
+type GameCheckpoint={
+  version:1
+  world:ReturnType<VoxelWorld['captureCheckpoint']>
+  water:ReturnType<Town['water']['captureCheckpoint']>
+  bell:ReturnType<Town['getBellState']>
+  truck:ReturnType<ConstructionTruck['saveState']>
+  player:ReturnType<Player['saveState']>
+  equipment:ReturnType<Toolbelt['saveState']>
+  approved:boolean
+  selected:number
+}
 
 function launch(){
   const renderer=new THREE.WebGLRenderer({canvas,antialias:true,powerPreference:'high-performance'})
@@ -78,24 +92,33 @@ function launch(){
   let mode:Mode='title',selected=0,approved=false,noticeTime=0,hasOpened=false,previousCharges=-1
   let muted=false
   try{muted=localStorage.getItem('waiver-bay-muted')==='1'}catch{}
-  let world:VoxelWorld,town:ReturnType<typeof buildTown>,belt:Toolbelt,player:Player
+  let world:VoxelWorld,town:Town,belt:Toolbelt,player:Player,truck:ConstructionTruck
+  const checkpoints=new CheckpointStore<GameCheckpoint>()
+  let hasSave=false,checkpointBusy=false
   const held=new Set<string>()
   const guide=el<HTMLDialogElement>('guide')
   const toBell=new THREE.Vector3()
-  let touchX=0,touchForward=0,fireHeld=false,jumpQueued=false
+  let touchX=0,touchForward=0,fireHeld=false,jumpQueued=false,touchBraking=false
   const touchFire=document.querySelector<HTMLButtonElement>('[data-action="fire"]')!
   const touchRing=document.querySelector<HTMLButtonElement>('[data-action="interact"]')!
   const touchDetonate=document.querySelector<HTMLButtonElement>('[data-action="detonate"]')!
   let redraw=true,shadowTime=0,shadowDelay=0,lastRemoval=0
   const isTouch=matchMedia('(pointer:coarse)').matches
+  const marker=el('loader-marker'),range=el('loader-range'),projected=new THREE.Vector3()
+  const noDriveInput={forward:0,steer:0,brake:false}
+  let previousSpeed=-1
 
   function setUpTown(){
-    if(belt){belt.dispose();town.dispose();world.dispose()}
+    if(belt){belt.dispose();truck.dispose();town.dispose();world.dispose()}
     world=new VoxelWorld(scene)
     town=buildTown(world,scene)
     world.flush()
-    player=new Player(camera,world)
+    truck=new ConstructionTruck(scene,world)
+    truck.setMuted(muted)
+    truck.setPaused(mode!=='playing')
+    player=new Player(camera,world,(x,y,z)=>truck.containsPoint(x,y,z))
     belt=new Toolbelt(scene,camera,world)
+    belt.onExplosion=(point,radius)=>truck.reactToBlast(point,radius)
     belt.setMuted(muted)
     approved=false
     hasOpened=false
@@ -107,6 +130,7 @@ function launch(){
     renderer.shadowMap.needsUpdate=true
   }
   function select(i:number){
+    if(truck?.driving)return
     selected=i
     fireHeld=false
     touchFire.textContent=i===3?'Throw':'Fire'
@@ -132,7 +156,9 @@ function launch(){
     redraw=true
     mode=next
     document.body.dataset.state=next
-    belt.setVisible(next==='playing')
+    syncSeat()
+    truck.setPaused(next!=='playing')
+    refreshCheckpointButtons()
     el('reset').hidden=next!=='paused'
     el('hint').style.display='none'
     el('notice').style.display='none'
@@ -148,6 +174,69 @@ function launch(){
       el('play-text').textContent='RESUME'
     }
   }
+  function syncSeat(){
+    document.body.dataset.driving=String(truck.driving)
+    belt.setVisible(mode==='playing'&&!truck.driving)
+    marker.hidden=true
+    fireHeld=false
+    previousSpeed=-1
+  }
+  function refreshCheckpointButtons(){
+    el('checkpoint-actions').hidden=mode==='playing'||(mode==='title'&&!hasSave)
+    el('quick-save').hidden=mode!=='paused'
+    el<HTMLButtonElement>('quick-save').disabled=checkpointBusy
+    el<HTMLButtonElement>('quick-load').disabled=!hasSave||checkpointBusy
+  }
+  function capture():GameCheckpoint{
+    return {version:1,world:world.captureCheckpoint(),water:town.water.captureCheckpoint(),bell:town.getBellState(),
+      truck:truck.saveState(),player:player.saveState(),equipment:belt.saveState(),approved,selected}
+  }
+  function applyCheckpoint(data:GameCheckpoint){
+    if(data.version!==1||!Number.isInteger(data.selected)||!toolNames[data.selected])throw Error('Unknown checkpoint')
+    setUpTown()
+    world.restoreCheckpoint(data.world)
+    town.water.restoreCheckpoint(data.water)
+    town.setBellState(data.bell)
+    town.update(0)
+    player.restoreState(data.player)
+    select(data.selected)
+    belt.restoreState(data.equipment)
+    truck.restoreState(data.truck)
+    truck.setMuted(muted)
+    approved=data.approved
+    hasOpened=true
+    previousCharges=-1
+    el('job-copy').textContent=approved?'Window approved.':'Install a walk-up window.'
+    redraw=renderer.shadowMap.needsUpdate=true
+  }
+  async function quickSave(){
+    if(checkpointBusy||mode==='title')return
+    checkpointBusy=true;refreshCheckpointButtons()
+    try{
+      const storage=await checkpoints.save(capture())
+      hasSave=true
+      showNotice(storage==='disk'?'Checkpoint saved.':'Checkpoint saved for this tab.')
+    }catch{showNotice('Could not save this checkpoint.')}
+    finally{checkpointBusy=false;refreshCheckpointButtons()}
+  }
+  async function quickLoad(){
+    if(checkpointBusy)return
+    checkpointBusy=true;refreshCheckpointButtons()
+    try{
+      const saved=await checkpoints.load()
+      if(!saved){hasSave=false;showNotice('Quick save a checkpoint first.');return}
+      const prior=capture(),next=mode==='title'?'paused':mode
+      clearInput()
+      try{applyCheckpoint(saved)}catch(error){applyCheckpoint(prior);state(next);throw error}
+      state(next)
+      camera.fov=truck.driving?65:73
+      camera.updateProjectionMatrix()
+      if(truck.driving)truck.update(0,noDriveInput,camera)
+      else player.look(0,0)
+      showNotice('Checkpoint loaded.')
+    }catch{showNotice('Could not load this checkpoint.')}
+    finally{checkpointBusy=false;refreshCheckpointButtons()}
+  }
   function soundIcon(){
     el('audio').innerHTML=icon(muted?'muted':'sound')
     el('audio').setAttribute('aria-label',muted?'Enable sound':'Mute sound')
@@ -158,16 +247,18 @@ function launch(){
     jumpQueued=false
     fireHeld=false
     touchX=touchForward=0
+    touchBraking=false
     const stick=document.querySelector<HTMLElement>('.stick i')
     if(stick)stick.style.transform=''
   }
   function begin(){
     if(guide.open||mode==='playing')return
     clearInput()
-    camera.fov=73
+    camera.fov=truck.driving?65:73
     camera.updateProjectionMatrix()
     state('playing')
-    player.look(0,0)
+    if(truck.driving)truck.update(0,noDriveInput,camera)
+    else player.look(0,0)
     if(!isTouch && canvas.requestPointerLock){
       try{const pending=canvas.requestPointerLock();if(pending)pending.catch(()=>{})}catch{}
     }
@@ -194,6 +285,24 @@ function launch(){
     return !block
   }
   function interact(){
+    if(truck.driving){
+      const exit=truck.findExit()
+      if(!exit){showNotice('No clear space to exit. Reverse a little.');return}
+      truck.exit()
+      player.standAt(exit,truck.facing)
+      camera.fov=73;camera.updateProjectionMatrix()
+      clearInput();syncSeat()
+      return
+    }
+    if(truck.canEnter(player.feet)){
+      truck.enter()
+      camera.fov=65;camera.updateProjectionMatrix()
+      clearInput();syncSeat()
+      truck.update(0,noDriveInput,camera)
+      if(isTouch)showNotice('Left stick · Drive and steer',2.5)
+      else{noticeTime=0;el('notice').style.display='none'}
+      return
+    }
     if(!nearBell())return
     belt.ringBell()
     approved=true
@@ -216,10 +325,14 @@ function launch(){
   el<HTMLButtonElement>('play').disabled=false
   el('play').addEventListener('click',begin)
   el('reset').addEventListener('click',reset)
+  el('quick-save').addEventListener('click',()=>void quickSave())
+  el('quick-load').addEventListener('click',()=>void quickLoad())
+  void checkpoints.has().then(found=>{hasSave=hasSave||found;refreshCheckpointButtons()})
   el('pause').addEventListener('click',pauseGame)
   el('audio').addEventListener('click',()=>{
     muted=!muted
     belt.setMuted(muted)
+    truck.setMuted(muted)
     soundIcon()
     try{localStorage.setItem('waiver-bay-muted',muted?'1':'0')}catch{}
   })
@@ -233,9 +346,9 @@ function launch(){
     el('fullscreen').title=label
   })
   const controls=isTouch?[
-    ['Move','Left stick'],['Look','Drag the scene'],['Select tool','Tap equipment'],['Use tool / Throw TNT','Fire / Throw'],['Detonate TNT','Detonate'],['Jump','Jump'],['Ring service bell','Ring']
+    ['Move','Left stick'],['Look','Drag the scene'],['Select tool','Tap equipment'],['Use tool / Throw TNT','Fire / Throw'],['Detonate TNT','Detonate'],['Jump','Jump'],['Ring service bell','Ring'],['Enter / Exit loader','Drive / Exit'],['Drive and steer','Left stick'],['Quick save / load','Pause menu']
   ]:[
-    ['Move / Sprint','W A S D / Shift'],['Look','Mouse'],['Jump','Space'],['Select tool','1 – 7 / Wheel'],['Use tool / Throw TNT','Left click'],['Detonate TNT','Right click / F'],['Ring service bell','E'],['Pause','Esc']
+    ['Move / Sprint','W A S D / Shift'],['Look','Mouse'],['Jump / Vehicle brake','Space'],['Select tool','1 – 7 / Wheel'],['Use tool / Throw TNT','Left click'],['Detonate TNT','Right click / F'],['Ring bell / Enter or exit loader','E'],['Drive / Steer','W S / A D'],['Quick save / Quick load','F5 / F9'],['Pause','Esc']
   ]
   el('keys').innerHTML=controls.map(([key,value])=>'<div><dt>'+key+'</dt><dd>'+value+'</dd></div>').join('')
   el('controls').addEventListener('click',()=>guide.showModal())
@@ -245,7 +358,7 @@ function launch(){
   canvas.addEventListener('pointerdown',e=>{
     if(e.pointerType==='touch')return
     if(mode==='title'&&e.button===0){begin();return}
-    if(mode!=='playing')return
+    if(mode!=='playing'||truck.driving)return
     if(e.button===2){e.preventDefault();belt.detonate();return}
     if(e.button!==0)return
     belt.use()
@@ -253,7 +366,7 @@ function launch(){
   })
   addEventListener('pointerup',e=>{if(e.button===0)fireHeld=false})
   document.addEventListener('mousemove',e=>{
-    if(mode==='playing'&&(document.pointerLockElement===canvas||e.target===canvas))player.look(e.movementX,e.movementY)
+    if(mode==='playing'&&!truck.driving&&(document.pointerLockElement===canvas||e.target===canvas))player.look(e.movementX,e.movementY)
   })
   let locked=false
   document.addEventListener('pointerlockchange',()=>{
@@ -263,6 +376,11 @@ function launch(){
   })
   addEventListener('keydown',e=>{
     if(guide.open)return
+    if((e.code==='F5'||e.code==='F9')&&(mode!=='title'||e.code==='F9')){
+      e.preventDefault()
+      if(!e.repeat)void(e.code==='F5'?quickSave():quickLoad())
+      return
+    }
     if(e.code==='Escape'&&mode==='playing'){pauseGame();return}
     if(mode!=='playing')return
     if(['Space','Tab','ArrowUp','ArrowDown','ArrowLeft','ArrowRight'].includes(e.code))e.preventDefault()
@@ -271,7 +389,7 @@ function launch(){
     const number=e.code.startsWith('Digit')?Number(e.code.slice(5)):0
     if(number>=1&&number<=toolNames.length)select(number-1)
     if(e.code==='Space')jumpQueued=true
-    if(e.code==='KeyF')belt.detonate()
+    if(e.code==='KeyF'&&!truck.driving)belt.detonate()
     if(e.code==='KeyE')interact()
   })
   addEventListener('keyup',e=>held.delete(e.code))
@@ -285,12 +403,12 @@ function launch(){
   addEventListener('resize',resize)
   let lookPointer:number|null=null,lookX=0,lookY=0
   canvas.addEventListener('pointerdown',e=>{
-    if(e.pointerType!=='touch'||mode!=='playing')return
+    if(e.pointerType!=='touch'||mode!=='playing'||truck.driving)return
     lookPointer=e.pointerId;lookX=e.clientX;lookY=e.clientY
     canvas.setPointerCapture(e.pointerId)
   })
   canvas.addEventListener('pointermove',e=>{
-    if(e.pointerId!==lookPointer||mode!=='playing')return
+    if(e.pointerId!==lookPointer||mode!=='playing'||truck.driving)return
     player.look((e.clientX-lookX)*2.1,(e.clientY-lookY)*2.1)
     lookX=e.clientX;lookY=e.clientY
   })
@@ -310,11 +428,13 @@ function launch(){
     button.addEventListener('pointerdown',e=>{
       e.preventDefault()
       if(mode!=='playing')return
+      if(button.dataset.action==='brake'){touchBraking=true;button.setPointerCapture(e.pointerId);return}
       if(button.dataset.action==='jump')jumpQueued=true
       else if(button.dataset.action==='fire'){belt.use();fireHeld=selected!==3}
       else if(button.dataset.action==='detonate')belt.detonate()
       else interact()
     })
+    if(button.dataset.action==='brake')button.addEventListener('lostpointercapture',()=>{touchBraking=false})
   })
   let last=performance.now(),lastHint=''
   function frame(now:number){
@@ -323,13 +443,24 @@ function launch(){
     if(mode==='playing'){
       const side=Number(held.has('KeyD')||held.has('ArrowRight'))-Number(held.has('KeyA')||held.has('ArrowLeft'))+touchX
       const forward=Number(held.has('KeyW')||held.has('ArrowUp'))-Number(held.has('KeyS')||held.has('ArrowDown'))+touchForward
-      player.update(dt,side,forward,jumpQueued,held.has('ShiftLeft')||held.has('ShiftRight'))
+      if(truck.driving){
+        truck.update(dt,{steer:side,forward,brake:held.has('Space')||touchBraking},camera)
+        const speed=Math.round(Math.abs(truck.speed)*3.6)
+        if(speed!==previousSpeed){el('driver-speed').textContent=String(speed);previousSpeed=speed}
+        const gear=truck.speed<-.1?'R':truck.speed>.1?'D':'N'
+        if(el('gear').textContent!==gear)el('gear').textContent=gear
+        shadowTime=Math.max(shadowTime,.15)
+      }else{
+        truck.update(dt,noDriveInput,camera)
+        player.update(dt,side,forward,jumpQueued,held.has('ShiftLeft')||held.has('ShiftRight'))
+      }
       jumpQueued=false
       if(fireHeld)belt.use()
-      belt.update(dt,player.moving)
+      belt.update(dt,!truck.driving&&player.moving)
       world.update(dt)
       town.update(dt)
-      if(belt.removed!==lastRemoval){shadowTime=3;shadowDelay=0;lastRemoval=belt.removed}
+      const removal=belt.removed+truck.removed
+      if(removal!==lastRemoval){shadowTime=3;shadowDelay=0;lastRemoval=removal}
       if(shadowTime>0){
         shadowTime-=dt;shadowDelay-=dt
         if(shadowDelay<=0){renderer.shadowMap.needsUpdate=true;shadowDelay=.09}
@@ -340,10 +471,27 @@ function launch(){
         previousCharges=belt.charges
       }
       let message=''
-      const withinReach=nearBell()
-      if(isTouch&&touchRing.hidden===withinReach)touchRing.hidden=!withinReach
-      if(withinReach) message=isTouch?'Ring the service bell':'[ E ]   Ring service bell'
-      else if(selected===3&&!isTouch)message='Left click · Throw TNT    /    Right click · Detonate'
+      const atTruck=!truck.driving&&truck.canEnter(player.feet)
+      const atBell=!truck.driving&&!atTruck&&nearBell()
+      const action=truck.driving?'Exit':atTruck?'Drive':atBell?'Ring':''
+      if(isTouch){
+        if(touchRing.hidden===Boolean(action))touchRing.hidden=!action
+        if(action&&touchRing.textContent!==action)touchRing.textContent=action
+      }
+      if(atTruck)message=isTouch?'Wheel loader':'[ E ]   Drive wheel loader'
+      else if(atBell)message=isTouch?'Ring the service bell':'[ E ]   Ring service bell'
+      else if(!truck.driving&&selected===3&&!isTouch)message='Left click · Throw TNT    /    Right click · Detonate'
+      const distance=truck.position.distanceTo(player.feet)
+      if(!truck.driving&&!atTruck&&distance<30){
+        projected.copy(truck.position);projected.y+=3.45
+        projected.project(camera)
+        marker.hidden=projected.z<0||projected.z>1||Math.abs(projected.x)>.93||Math.abs(projected.y)>.84
+        if(!marker.hidden){
+          marker.style.left=((projected.x+1)*50)+'%';marker.style.top=((1-projected.y)*50)+'%'
+          const metres=Math.round(distance)+' m'
+          if(range.textContent!==metres)range.textContent=metres
+        }
+      }else marker.hidden=true
       if(message!==lastHint||el('hint').style.display==='none'&&message){
         el('hint').textContent=message;el('hint').style.display=message?'block':'none';lastHint=message
       }

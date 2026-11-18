@@ -367,6 +367,8 @@ type Thrown = {
 };
 const cooldowns = [.40, .48, .63, .33, .16, .68, .44];
 const animationTimes = [.37, .31, .39, .33, .16, .46, .30];
+const rocketBlastRadius = 3.45;
+const tntBlastRadius = 4.2;
 const surfaces: Record<string, number[]> = {
   brick: [0xbf7f59, 0xb96f4f, 0xc99d81], wood: [0xd3a673, 0xa78051, 0xcc975d],
   glass: [0xabddd6, 0xd1e8df, 0x91c0c4], metal: [0xfad884, 0x9faeab, 0xe9bb68],
@@ -376,6 +378,7 @@ const surfaces: Record<string, number[]> = {
 
 export class Toolbelt {
   removed = 0;
+  onExplosion?: (position:THREE.Vector3,radius:number)=>void;
   get charges() { return this.thrown.reduce((total, body) => total + Number(body.kind === 'charge'), 0); }
 
   private active = 0;
@@ -402,6 +405,7 @@ export class Toolbelt {
   private swap = 0;
   private cooldown = 0;
   private seed = 90475;
+  private flash=new THREE.PointLight(0xffbc6a,0,14,2);
 
   constructor(private scene: THREE.Scene, private camera: THREE.PerspectiveCamera, private world: VoxelWorld) {
     this.models = [hammer(this.material), shotgun(this.material), launcher(this.material), tnt(this.material, true),
@@ -420,6 +424,7 @@ export class Toolbelt {
     rocket.block(0, 0, .236, .100, .100, .10, 0xffb65d);
     this.rocketPrototype = rocket.finish(this.material);
     this.chargePrototype = tnt(this.material, false);
+    scene.add(this.flash);
     const newspaper = new BlockModel();
     bundle(newspaper, 0, 0);
     this.paperPrototype = newspaper.finish(this.material);
@@ -429,6 +434,35 @@ export class Toolbelt {
   setVisible(visible: boolean) { this.mount.visible = visible; }
   setMuted(muted: boolean) { this.sound.setMuted(muted); }
   ringBell() { this.sound.play('bell'); }
+
+  saveState(){
+    return {
+      cooldown:this.cooldown,seed:this.seed,
+      rockets:this.rockets.map(r=>({position:r.mesh.position.toArray(),direction:r.direction.toArray(),age:r.age,trail:r.trail})),
+      thrown:this.thrown.map(b=>({kind:b.kind,position:b.mesh.position.toArray(),rotation:b.mesh.quaternion.toArray(),
+        velocity:b.velocity.toArray(),age:b.age,spin:b.spin,resting:b.resting,struck:b.struck}))
+    };
+  }
+
+  restoreState(data:ReturnType<Toolbelt['saveState']>){
+    if(!Array.isArray(data.rockets)||data.rockets.length>32||!Array.isArray(data.thrown)||data.thrown.length>86)throw Error('Invalid equipment checkpoint');
+    for(const r of this.rockets)r.mesh.removeFromParent();
+    for(const b of this.thrown)b.mesh.removeFromParent();
+    this.rockets.length=0;this.thrown.length=0;
+    this.cooldown=data.cooldown;this.seed=data.seed;
+    for(const saved of data.rockets){
+      const mesh=this.rocketPrototype.clone(),direction=new THREE.Vector3().fromArray(saved.direction);
+      mesh.position.fromArray(saved.position);mesh.quaternion.setFromUnitVectors(forward,direction);
+      this.scene.add(mesh);this.rockets.push({mesh,direction,age:saved.age,trail:saved.trail});
+    }
+    for(const saved of data.thrown){
+      const body=this.createThrownBody(saved.kind);
+      body.mesh.position.fromArray(saved.position);body.mesh.quaternion.fromArray(saved.rotation);
+      body.velocity.fromArray(saved.velocity);body.age=saved.age;body.spin=saved.spin;
+      body.resting=saved.resting;body.struck=saved.struck;
+      this.thrown.push(body);this.scene.add(body.mesh);
+    }
+  }
 
   select(index: number) {
     if (!Number.isInteger(index) || index < 0 || index >= this.models.length || index === this.active) return;
@@ -499,7 +533,7 @@ export class Toolbelt {
       case 2: {
         this.sound.play('launch');
         const initial = this.trace(position, direction, .65);
-        if (initial) { this.explode(initial.point, 2.8); break; }
+        if (initial) { this.explode(initial.point, rocketBlastRadius); break; }
         const mesh = this.rocketPrototype.clone();
         mesh.position.copy(position).addScaledVector(direction, .65);
         mesh.quaternion.setFromUnitVectors(forward, direction);
@@ -528,7 +562,7 @@ export class Toolbelt {
     for (let i = this.thrown.length - 1; i >= 0; i--) {
       const body = this.thrown[i];
       if (body.kind !== 'charge') continue;
-      this.explode(body.mesh.position, 3.35, count++ < 2);
+      this.explode(body.mesh.position, tntBlastRadius, count++ < 2);
       body.mesh.removeFromParent();
       this.thrown.splice(i, 1);
     }
@@ -570,11 +604,21 @@ export class Toolbelt {
     this.streaks.push({mesh, life: rifle ? .065 : .038});
   }
 
-  private launchBody(kind: Thrown['kind'], origin: THREE.Vector3, direction: THREE.Vector3) {
+  private createThrownBody(kind:Thrown['kind']):Thrown {
     const isCharge = kind === 'charge';
     const mesh = (isCharge ? this.chargePrototype : this.paperPrototype).clone();
     mesh.name = isCharge ? 'Armed TNT' : 'Waiver Bay Gazette';
     mesh.scale.setScalar(isCharge ? 1.55 : 1.84);
+    const body:Thrown={kind,mesh,velocity:new THREE.Vector3(),age:0,spin:0,resting:false,struck:false};
+    if (isCharge) {
+      const lamp = new THREE.Mesh(this.lampGeometry, this.lampMaterial);
+      lamp.position.set(-.014, .011, .076); mesh.add(lamp); body.lamp = lamp;
+    }
+    return body;
+  }
+  private launchBody(kind: Thrown['kind'], origin: THREE.Vector3, direction: THREE.Vector3) {
+    const isCharge=kind==='charge',body=this.createThrownBody(kind);
+    const {mesh,velocity}=body;
     const side = new THREE.Vector3(1, 0, 0).applyQuaternion(this.camera.getWorldQuaternion(new THREE.Quaternion()));
     const release = direction.clone().multiplyScalar(.52).addScaledVector(side, .12).addScaledVector(up, -.11);
     const reach = release.length();
@@ -583,13 +627,9 @@ export class Toolbelt {
     const offset = obstacle ? Math.max(0, origin.distanceTo(obstacle.point) - .16) : reach;
     mesh.position.copy(origin).addScaledVector(release, offset);
     mesh.rotation.set(.3, this.random() * .5, -.2);
-    const velocity = direction.clone().multiplyScalar(isCharge ? 10.1 : 17.7);
+    velocity.copy(direction).multiplyScalar(isCharge ? 10.1 : 17.7);
     velocity.y += isCharge ? 3.25 : .98;
-    const body: Thrown = {kind, mesh, velocity, age: 0, spin: 5 + this.random() * 4, resting: false, struck: false};
-    if (isCharge) {
-      const lamp = new THREE.Mesh(this.lampGeometry, this.lampMaterial);
-      lamp.position.set(-.014, .011, .076); mesh.add(lamp); body.lamp = lamp;
-    }
+    body.spin=5+this.random()*4;
     const limit = isCharge ? 64 : 22;
     let matching = 0;
     let oldest = -1;
@@ -670,22 +710,32 @@ export class Toolbelt {
 
   private explode(position: THREE.Vector3, radius: number, audible = true) {
     this.removed += this.world.damage(position, radius, 1);
+    this.onExplosion?.(position,radius);
+    this.flash.position.copy(position);
+    this.flash.intensity=32*radius;
     if (audible) {
       const distance = this.camera.getWorldPosition(new THREE.Vector3()).distanceTo(position);
       this.sound.play('blast', Math.max(.19, 1 / (1 + distance * .053)));
     }
     const fire = [0xffbf58, 0xffce71, 0xeb8b43, 0xffde98];
     const dust = [0x978b74, 0xa99c86, 0x827966, 0xaca593];
-    for (let i = 0; i < 42; i++) {
+    for (let i = 0; i < 58; i++) {
       const direction = new THREE.Vector3(this.random() - .5, this.random() * 1.25 - .37, this.random() - .5).normalize();
       const start = position.clone().addScaledVector(direction, this.random() * radius * .45);
       const speed = 1 + this.random();
-      if (i < 22) this.dust.emit(start, direction.clone().multiplyScalar(speed * 3.3), dust[i % 4], .6 + this.random() * .7, .45 + this.random() * .44, i);
-      else this.sparks.emit(start, direction.multiplyScalar(speed * 5.7), fire[i % 4], .15 + this.random() * .3, .12 + this.random() * .26, i);
+      if (i < 32) this.dust.emit(start, direction.clone().multiplyScalar(speed * 4.8), dust[i % 4], .75 + this.random() * .9, .58 + this.random() * .64, i);
+      else this.sparks.emit(start, direction.multiplyScalar(speed * 7.5), fire[i % 4], .19 + this.random() * .34, .18 + this.random() * .34, i);
+    }
+    for(let i=0;i<14;i++){
+      const angle=(i+this.random()*.6)*Math.PI*2/14;
+      const lateral=new THREE.Vector3(Math.cos(angle),.10+this.random()*.18,Math.sin(angle));
+      const start=position.clone().addScaledVector(lateral,radius*.58);
+      this.dust.emit(start,lateral.multiplyScalar(4+this.random()*3),dust[i%4],1.05+this.random()*.5,.55+this.random()*.35,angle);
     }
   }
 
   update(dt: number, moving: boolean) {
+    this.flash.intensity=Math.max(0,this.flash.intensity-dt*510);
     this.timer += dt;
     this.motion += dt * (moving ? 9.4 : 2.1);
     this.bob += ((moving ? 1 : 0) - this.bob) * Math.min(1, dt * 8);
@@ -713,7 +763,7 @@ export class Toolbelt {
       const step = dt * 19;
       const hit = this.trace(r.mesh.position, r.direction, step);
       if (hit || r.age > 5) {
-        if (hit) this.explode(hit.point, 2.8);
+        if (hit) this.explode(hit.point, rocketBlastRadius);
         r.mesh.removeFromParent(); this.rockets.splice(i, 1); continue;
       }
       r.mesh.position.addScaledVector(r.direction, step);
@@ -742,6 +792,8 @@ export class Toolbelt {
   }
 
   dispose() {
+    this.flash.removeFromParent();
+    this.flash.dispose();
     this.mount.removeFromParent();
     this.models.forEach(model => model.geometry.dispose());
     this.rocketPrototype.geometry.dispose(); this.chargePrototype.geometry.dispose();

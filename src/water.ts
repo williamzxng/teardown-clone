@@ -3,10 +3,19 @@ import { VoxelWorld } from './voxel';
 
 const CELL=.25, FLOOR=7, FULL=9.34, RADIUS=2.25, G=9.8;
 const POOL_STEP=.65, POOL_AREA=POOL_STEP*POOL_STEP, GRID=65;
-const MAX_DROPS=440, MAX_SPRAY=180, MAX_JETS=12, SEGMENTS=24, SIDES=5;
+const MAX_DROPS=440, MAX_SPRAY=180, MAX_JETS=12, SEGMENTS=24, SIDES=8;
 type Opening={x:number;y:number;z:number;nx:number;ny:number;nz:number;key:number;floor:boolean};
 type Outlet={holes:Opening[];x:number;y:number;z:number;vx:number;vy:number;vz:number;rate:number;radius:number;age:number;packetTime:number;pending:number};
 type Drop={x:number;y:number;z:number;vx:number;vy:number;vz:number;volume:number;radius:number;life:number};
+
+export interface WaterCheckpoint {
+  version: 1;
+  volume: number; drained: boolean; elapsed: number; scanTime: number; poolTime: number;
+  absent: number[];
+  outlets: (Omit<Outlet,'holes'> & {holes:number[]})[];
+  drops: Drop[]; spray: Drop[];
+  ground: [index:number,volume:number,bed:number][];
+}
 
 // Cell probes use integer voxel coordinates local to the tank. Connectivity is face/edge-local.
 const offsetKey=(x:number,y:number,z:number)=>x+16+(z+16)*32+(y+1)*1024;
@@ -154,7 +163,7 @@ export class WaterTank {
       const base=hole.floor?FLOOR:hole.y-.125, head=level-base;
       if(head<=.006)continue;
       const wet=hole.floor?1:Math.min(1,head/CELL);
-      const flow=.0875*wet*Math.sqrt(2*G*Math.max(.002,head-.125*wet));
+      const flow=.073*wet*Math.sqrt(2*G*Math.max(.002,head-.125*wet));
       rate+=flow;x+=hole.x*flow;y+=(hole.floor?FLOOR-.14:base+.125*wet)*flow;z+=hole.z*flow;
       nx+=hole.nx*flow;ny+=hole.ny*flow;nz+=hole.nz*flow;
     }
@@ -173,9 +182,9 @@ export class WaterTank {
     if(Math.hypot(nx,nz)<.05 && !origin.floor){nx=origin.nx;nz=origin.nz;}
     out.x=origin.x+origin.nx*.19;out.z=origin.z+origin.nz*.19;
     out.y=origin.floor?FLOOR-.28:Math.min(level-.01,Math.max(origin.y-.115,Math.min(origin.y+.09,y)));
-    const speed=Math.max(.5,Math.sqrt(2*G*Math.max(.02,level-out.y))*.85);
+    const speed=Math.max(.42,Math.sqrt(2*G*Math.max(.02,level-out.y))*.69);
     out.vx=nx*speed;out.vy=ny*speed-.18;out.vz=nz*speed;
-    out.radius=Math.min(.8,Math.max(.052,Math.sqrt(rate/(Math.PI*speed))*.94));
+    out.radius=Math.min(1.12,Math.max(.075,Math.sqrt(rate/(Math.PI*speed))*1.28));
   }
 
   private emptyPackets() {
@@ -206,7 +215,7 @@ export class WaterTank {
       const interval=Math.max(.045,Math.min(.55,total/(o.rate*110)));
       if(o.packetTime<interval && this.volume>.0001)continue;
       o.packetTime=0;
-      const jitter=o.radius*.45;
+      const jitter=o.radius*.28;
       this.addDrop(o.x+(Math.random()-.5)*jitter,o.y,o.z+(Math.random()-.5)*jitter,o.vx+(Math.random()-.5)*jitter,o.vy,o.vz+(Math.random()-.5)*jitter,o.pending);
       o.pending=0;
     }
@@ -284,7 +293,7 @@ export class WaterTank {
       const oldBed=this.bed[i],ground=this.terrain(this.gridX(i),this.gridZ(i),oldBed);
       if(Number.isFinite(ground))this.bed[i]=ground;
       const depth=this.pool[i]/POOL_AREA,h=this.bed[i]+depth;
-      if(depth<=.042)continue;
+      if(depth<=.057)continue;
       const ix=i%GRID;
       for(const direction of [-1,1,-GRID,GRID]) {
         const next=i+direction;
@@ -292,15 +301,19 @@ export class WaterTank {
         let nb=this.bed[next];
         if(!this.wet.has(next)) nb=this.terrain(this.gridX(next),this.gridZ(next),this.bed[i]);
         if(!Number.isFinite(nb))continue;
-        const spill=Math.min((depth-.033)*.22,(h-nb-this.pool[next]/POOL_AREA-.009)*.22)*POOL_AREA;
+        const spill=Math.min((depth-.046)*.15,(h-nb-this.pool[next]/POOL_AREA-.012)*.15)*POOL_AREA;
         if(spill<=.00008)continue;
         this.delta[i]-=spill;this.delta[next]+=spill;this.bed[next]=nb;this.wetChanges.add(next);
       }
     }
     for(const i of this.wetChanges)this.wet.add(i);
+    for(const i of this.wet)this.pool[i]+=this.delta[i];
+    this.drawPool();
+  }
+
+  private drawPool() {
     let count=0;
     for(const i of this.wet) {
-      this.pool[i]+=this.delta[i];
       const depth=this.pool[i]/POOL_AREA;
       if(depth<.001)continue;
       const extent=POOL_STEP*Math.min(1.015,Math.sqrt(depth/.025));
@@ -364,6 +377,40 @@ export class WaterTank {
     }
     if(this.outlets.length||this.jets.geometry.drawRange.count)this.drawJets();
     if(this.wet.size){this.poolTime+=dt;if(this.poolTime>=.09){this.poolTime=0;this.spread();}}
+  }
+
+  captureCheckpoint(): WaterCheckpoint {
+    return {
+      version:1,volume:this.volume,drained:this.drained,elapsed:this.elapsed,scanTime:this.scanTime,poolTime:this.poolTime,
+      absent:[...this.absent],outlets:this.outlets.map(o=>({...o,holes:o.holes.map(h=>h.key)})),
+      drops:this.drops.map(d=>({...d})),spray:this.spray.map(d=>({...d})),
+      ground:[...this.wet].map(i=>[i,this.pool[i],this.bed[i]]),
+    };
+  }
+
+  restoreCheckpoint(saved: WaterCheckpoint) {
+    const invalid=()=>{throw new Error('The water checkpoint is incompatible or damaged.');};
+    const openings=new Map(this.probes.map(h=>[h.key,h]));
+    if(saved?.version!==1 || ![saved.volume,saved.elapsed,saved.scanTime,saved.poolTime].every(Number.isFinite) ||
+       saved.volume<0 || saved.volume>this.area*(FULL-FLOOR)+.001 || typeof saved.drained!=='boolean' ||
+       !Array.isArray(saved.absent) || saved.absent.length>this.probes.length || !saved.absent.every(k=>openings.has(k)) ||
+       !Array.isArray(saved.outlets) || saved.outlets.length>this.probes.length ||
+       !Array.isArray(saved.drops) || saved.drops.length>MAX_DROPS || !Array.isArray(saved.spray) || saved.spray.length>MAX_SPRAY ||
+       !Array.isArray(saved.ground) || saved.ground.length>this.pool.length)invalid();
+    const outlets=saved.outlets.map(o=>{
+      if(!o || ![o.x,o.y,o.z,o.vx,o.vy,o.vz,o.rate,o.radius,o.age,o.packetTime,o.pending].every(Number.isFinite) ||
+         !Array.isArray(o.holes) || o.holes.length>this.probes.length || !o.holes.every(k=>openings.has(k)))invalid();
+      return {...o,holes:o.holes.map(k=>openings.get(k)!)};
+    });
+    for(const d of [...saved.drops,...saved.spray])if(!d||![d.x,d.y,d.z,d.vx,d.vy,d.vz,d.volume,d.radius,d.life].every(Number.isFinite))invalid();
+    for(const [i,volume,bed] of saved.ground)if(!Number.isInteger(i)||i<0||i>=this.pool.length||!Number.isFinite(volume)||!Number.isFinite(bed))invalid();
+    this.volume=saved.volume;this.drained=saved.drained;this.elapsed=saved.elapsed;this.scanTime=saved.scanTime;this.poolTime=saved.poolTime;
+    this.outlets=outlets;this.absent=new Set(saved.absent);
+    this.drops.length=0;this.drops.push(...saved.drops.map(d=>({...d})));
+    this.spray.length=0;this.spray.push(...saved.spray.map(d=>({...d})));
+    this.wet.clear();this.wetChanges.clear();this.pool.fill(0);this.bed.fill(NaN);this.delta.fill(0);
+    for(const [i,volume,bed] of saved.ground){this.wet.add(i);this.pool[i]=volume;this.bed[i]=bed;}
+    this.drawFill();this.drawDrops(this.drops,this.droplets,false);this.drawDrops(this.spray,this.foam,true);this.drawPool();this.drawJets();
   }
 
   dispose() {

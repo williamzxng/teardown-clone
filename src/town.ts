@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { buildWorksYard } from './yard';
 import { VoxelWorld, type MaterialKind } from './voxel';
 import { WaterTank } from './water';
 
@@ -95,6 +96,8 @@ export function buildTown(world: VoxelWorld, scene: THREE.Scene) {
   pavement(4,-29,17,0,'east-paving');
   pavement(-26,7.5,-4,9.0,'southwest-paving');
   pavement(4,7.5,23,9.0,'southeast-paving');
+  buildWorksYard(world,ground);
+  lettering('WORKS YARD',9.75,3.51,18.506,4.08,.44,'#efe2bb',[9.75,3.51,18.38]);
   const streetGeometry = new THREE.BufferGeometry();
   streetGeometry.setAttribute('position',new THREE.Float32BufferAttribute(groundVertices,3));
   streetGeometry.setAttribute('color',new THREE.Float32BufferAttribute(groundColors,3));
@@ -173,6 +176,30 @@ export function buildTown(world: VoxelWorld, scene: THREE.Scene) {
     }
   }
 
+  // Build the slabs around the real opening so a player and debris can pass through it.
+  function openSlab(b:Box,x0:number,x1:number,z0:number,z1:number,y:number,top:number,
+    left:number,right:number,back:number,front:number,color:Hue,material:MaterialKind) {
+    b(x0,y,z0,left,top,z1,color,material);
+    b(right,y,z0,x1,top,z1,color,material);
+    b(left,y,z0,right,top,back,color,material);
+    b(left,y,front,right,top,z1,color,material);
+  }
+
+  // Two half-metre tread runs meet on a full-width landing at the north end.
+  function switchback(b:Box,left:number,front:number,width:number,stepsPerRun:number,tread:Hue) {
+    const half=width/2,landingFront=front-.5*stepsPerRun,landingY=.25+.25*stepsPerRun;
+    for(let i=0;i<stepsPerRun;i++) {
+      const north=front-(i+1)*.5,top=.5+i*.25;
+      b(left,Math.max(.25,top-.5),north,left+half,top,north+.5,tread,'wood');
+      const south=landingFront+i*.5,returnTop=landingY+.25+i*.25;
+      b(left+half,returnTop-.5,south,left+width,returnTop,south+.5,tread,'wood');
+    }
+    b(left,landingY-.25,landingFront-1.25,left+width,landingY,landingFront,tread,'wood');
+    for(const x of [left,left+width-.25]) b(x,.25,landingFront-1.25,x+.25,landingY,landingFront-1,0x77694e,'wood');
+  }
+  const onFloor=(b:Box,level:number):Box=>(x,y,z,ex,ey,ez,tint,mat)=>
+    b(x,y+level-.25,z,ex,ey+level-.25,ez,tint,mat);
+
   // Permit Office. The bell sits directly behind the blank wall bearing the small job placard.
   const office=group('permit-office');
   const brick=[0xa8523e,0xa95540,0xb65d45,0xa7513e,0xb25943,0xb45c45];
@@ -189,7 +216,8 @@ export function buildTown(world: VoxelWorld, scene: THREE.Scene) {
   office(-15,3,-3.25,-12.75,3.25,-2.75,palette.cream,'stone');
   office(-14.75,2.5,-3.25,-13,3,-3,palette.glass,'glass');
   office(-14.75,2.5,-3.25,-13,2.75,-3,0x344d4b,'wood');
-  office(-16,4.5,-13,-4.5,4.75,-3,0x72746c,'stone');
+  openSlab(office,-16,-4.5,-13,-3,4.5,4.75,-15.5,-12.5,-12.5,-6.75,0x72746c,'stone');
+  switchback(office,-15.5,-6.75,3,9,0xa78861);
   office(-16,4.75,-13,-4.5,5,-12.75,palette.cream,'stone');
   office(-16,4.75,-13,-15.75,5,-3,palette.cream,'stone');
   office(-4.75,4.75,-13,-4.5,5,-3,palette.cream,'stone');
@@ -207,17 +235,39 @@ export function buildTown(world: VoxelWorld, scene: THREE.Scene) {
   office(-15.75,.25,-3.25,-15.5,3.25,-2.75,0xc48a65,'brick');
   office(-5,.25,-3.25,-4.75,3.25,-2.75,0xbf8160,'brick');
   for(let i=0;i<4;i++) office(-4.5,1+i*.5,-4,-4.25,1.25+i*.5,-3.25,0xb26b51,'brick');
-  for(let i=0;i<2;i++) ac(office,-13.5+2.75*i,4.75,-10.75);
-  roofVent(office,-7.75,4.75,-7);
-  office(-15.25,4.75,-9.25,-14.25,6.5,-8.25,brick[0],'brick');
-  office(-15.5,6.5,-9.5,-14,6.75,-8,0xb5ae93,'stone');
+  // The municipal records room is set back behind the original stepped parapet.
+  const upperBrick=[0xac6650,0xb36750,0xa9604c];
+  const recordsFront:Opening[]=[[-14.75,-12.75,5.5,7.25],[-12.25,-10.25,5.5,7.25],[-9.75,-8.25,4.75,7.0]];
+  const recordsSide:Opening[]=[[-11.5,-9.5,5.5,7.25],[-8.75,-6.75,5.5,7.25]];
+  panel(office,'x',-5.25,-16,-6.5,4.75,7.75,recordsFront,upperBrick,'brick');
+  panel(office,'x',-13,-16,-6.5,5,7.75,[],upperBrick,'brick');
+  panel(office,'z',-16,-13,-5,5,7.75,[],upperBrick,'brick');
+  panel(office,'z',-6.75,-13,-5,4.75,7.75,recordsSide,upperBrick,'brick');
+  for(const w of recordsFront.slice(0,2))windowX(office,...w,-5.25);
+  for(const w of recordsSide)windowZ(office,...w,-6.75);
+  office(-16.25,7.5,-13.25,-6.25,7.75,-4.75,palette.cream,'stone');
+  office(-16,7.75,-13,-6.5,8,-5,0x72746c,'stone');
+  // Access from the records-room terrace to the roof via a steel stair on the east wall.
+  for(let i=0;i<13;i++) {
+    const z=-5.0-i*.5,top=5+i*.25;
+    office(-6.5,top-.5,z-.5,-4.75,top,z,i%3===0?0x888f81:0x7c877e,'metal');
+  }
+  office(-6.75,7.75,-12.75,-4.75,8,-11.5,0x929a88,'metal');
+  const records=onFloor(office,4.75);
+  shelves(records,-10.75,-12.5);
+  table(records,-10.5,-8.75,2,1,1,0x9c7953);
+  records(-10.25,1.25,-8.5,-9.5,1.5,-8,0xded2b1,'plaster');
+  records(-7.75,.25,-11.75,-7.0,1.75,-10.75,0x668077,'metal');
+  ac(office,-12.25,8,-11.5);roofVent(office,-9.5,8,-9.25);
+  office(-15.25,8,-9.25,-14.25,9.0,-8.25,brick[0],'brick');
+  office(-15.5,9,-9.5,-14,9.25,-8,0xb5ae93,'stone');
   const furnishings=group('permit-furniture');
   furnishings(-9.25,.25,-6.5,-6,1,-5.25,0xa46e44,'wood');
   furnishings(-9.5,1,-6.75,-5.75,1.25,-5,0xd4aa70,'wood');
   furnishings(-5.75,.25,-10.5,-5,2.25,-9,0x677568,'metal');
   for (let i=0;i<3;i++) furnishings(-5.75,.5+i*.5,-9.0,-5.25,.75+i*.5,-8.75,palette.cream,'metal');
-  shelves(furnishings,-14.25,-12.5); table(furnishings,-13.5,-8.5,2.25,1.25,1,0xa88455);
-  furnishings(-13.25,1.25,-8.25,-12.5,1.75,-7.75,0x455653,'metal');
+  shelves(furnishings,-10.75,-12.5); table(furnishings,-12.25,-9.25,2,1,1,0xa88455);
+  furnishings(-12,1.25,-9,-11.25,1.75,-8.5,0x455653,'metal');
 
   // Tideway Diner. Sunny enamel facade and candy-striped canvas over a real bank of windows.
   const diner=group('tideway-diner');
@@ -232,21 +282,41 @@ export function buildTown(world: VoxelWorld, scene: THREE.Scene) {
   for(const win of dinerside) windowZ(diner,...win,6.5);
   diner(10.25,.25,-4.25,10.5,2.75,-3.75,0xb75539,'wood');
   diner(12,.25,-4.25,12.25,2.75,-3.75,0xb75539,'wood');
-  diner(6.25,3.5,-13,16,3.75,-3.75,0xe8d7a8,'metal');
-  diner(6.25,3.75,-13,16,4,-3.75,palette.darkTeal,'metal');
-  diner(6.5,4,-12.75,15.75,4.25,-4,0x8c9a8d,'metal');
+  openSlab(diner,6.25,16,-13,-3.75,3.5,3.75,7,10,-11,-5.75,0xe8d7a8,'metal');
+  openSlab(diner,6.25,16,-13,-3.75,3.75,4,7,10,-11,-5.75,palette.darkTeal,'metal');
+  openSlab(diner,6.5,15.75,-12.75,-4,4,4.25,7,10,-11,-5.75,0x8c9a8d,'metal');
+  switchback(diner,7,-5.75,3,8,0xb7a17b);
   for(let i=0;i<17;i++) {
     const x=6.75+i*.5, stripe=i%2 ? palette.pale : 0xb75540;
     diner(x,3.25,-4,x+.5,3.5,-3.5,stripe,'wood');
     diner(x,3,-3.75,x+.5,3.25,-3,stripe,'wood');
     diner(x,2.75,-3.25,x+.5,3,-2.75,stripe,'wood');
   }
-  diner(8.5,4,-5.25,8.75,4.75,-4.75,palette.iron,'metal');
-  diner(13.75,4,-5.25,14,4.75,-4.75,palette.iron,'metal');
-  diner(8.25,4.5,-5.25,14.25,5.75,-4.75,palette.darkTeal,'metal');
-  lettering('Tideway',11.25,5.11,-4.74,4.95,.77,'#fcdfac',[11.25,5.11,-4.87],0,'italic bold 96px Georgia');
-  ac(diner,13,4.25,-11.75);
-  roofVent(diner,7.5,4.25,-10.5);
+  diner(8.5,4,-4,8.75,4.75,-3.75,palette.iron,'metal');
+  diner(13.75,4,-4,14,4.75,-3.75,palette.iron,'metal');
+  diner(8.25,4.5,-4,14.25,5.75,-3.5,palette.darkTeal,'metal');
+  lettering('Tideway',11.25,5.11,-3.49,4.95,.77,'#fcdfac',[11.25,5.11,-3.65],0,'italic bold 96px Georgia');
+  // Upstairs, the proprietor's lunchroom opens onto the strip above the awning.
+  const seafoam=[0x8db0a0,0x95b4a0,0x8fac9a];
+  const loungeFront:Opening[]=[[8.5,10.25,4.25,6.5],[10.75,13,5,6.75],[13.25,15.25,5,6.75]];
+  const loungeSide:Opening[]=[[-11.75,-9.5,5,6.75],[-8.75,-6.25,5,6.75]];
+  panel(diner,'x',-5,6.5,15.75,4.25,7.25,loungeFront,seafoam,'wood');
+  panel(diner,'x',-12.75,6.5,15.75,4.25,7.25,[],seafoam,'wood');
+  panel(diner,'z',6.5,-12.75,-4.75,4.25,7.25,loungeSide,seafoam,'wood');
+  panel(diner,'z',15.5,-12.75,-4.75,4.25,7.25,[],seafoam,'wood');
+  for(const w of loungeFront.slice(1))windowX(diner,...w,-5,palette.pale);
+  for(const w of loungeSide)windowZ(diner,...w,6.5);
+  diner(6.25,7,-13,16,7.25,-4.5,palette.cream,'metal');
+  diner(6.25,7.25,-13,16,7.5,-4.5,palette.darkTeal,'metal');
+  diner(6.5,7.5,-12.75,15.75,7.75,-4.75,0x8c9a8d,'metal');
+  const lounge=onFloor(diner,4.25);
+  lounge(14,.25,-11.5,15.25,.75,-9.25,0xa9513b,'wood');
+  lounge(15,.75,-11.5,15.25,1.25,-9.25,0xbf644e,'wood');
+  table(lounge,12.75,-11,1,1,.75,palette.cream);
+  lounge(10.75,.25,-12.25,13.25,1,-11.75,palette.darkTeal,'wood');
+  lounge(10.5,1,-12.5,13.5,1.25,-11.5,palette.cream,'wood');
+  lounge(12.25,1.25,-12.25,12.75,1.75,-11.75,0x92755b,'metal');
+  ac(diner,13,7.75,-11.75);roofVent(diner,7.5,7.75,-10.5);
   const food=group('diner-furniture');
   for(let i=0;i<3;i++) {
     const z=-11.5+i*2.25;
@@ -354,15 +424,33 @@ export function buildTown(world: VoxelWorld, scene: THREE.Scene) {
   panel(bait,'z',-15,-24.75,-17,.25,3.75,[],boards,'wood');
   panel(bait,'z',-5.25,-24.75,-17,.25,3.75,[[-22.75,-20.25,1,2.75]],boards,'wood');
   windowX(bait,-14,-11.75,1,2.75,-17.25); windowX(bait,-8.25,-6,1,2.75,-17.25); windowZ(bait,-22.75,-20.25,1,2.75,-5.25);
-  for(let i=0;i<9;i++) {
-    bait(-15.5+i*.5,3.75+i*.25,-25,-15+i*.5,4.25+i*.25,-16.5,0x53635c,'metal');
-    bait(-5-i*.5,3.75+i*.25,-25,-4.5-i*.5,4.25+i*.25,-16.5,0x53635c,'metal');
-    if(i>0) bait(-15+i*.5,3.75+(i-1)*.25,-17.25,-5-i*.5,3.75+i*.25,-17,boards[i%4],'wood');
+  // A plank stair hugs the back wall; over the shop is the net-mender's loft.
+  openSlab(bait,-15,-5,-24.75,-17,2.75,3,-13.75,-8.25,-23.5,-22,0x947950,'wood');
+  for(let i=0;i<11;i++) {
+    const x=-13.75+i*.5,top=.5+i*.25;
+    bait(x,Math.max(.25,top-.5),-23.5,x+.5,top,-22,0xb39564,'wood');
   }
-  bait(-11.25,5.75,-25,-8.75,6,-16.5,0x6c7667,'metal');
+  const loftWindows:Opening[]=[[-13.5,-11.5,3.75,5.25],[-8.5,-6.5,3.75,5.25]];
+  panel(bait,'x',-17.25,-15,-5,3.75,5.25,loftWindows,boards,'wood');
+  panel(bait,'x',-24.75,-15,-5,3.75,5.25,[],boards,'wood');
+  panel(bait,'z',-15,-24.75,-17,3.75,5.25,[],boards,'wood');
+  panel(bait,'z',-5.25,-24.75,-17,3.75,5.25,[],boards,'wood');
+  for(const w of loftWindows)windowX(bait,...w,-17.25);
+  for(let i=0;i<9;i++) {
+    bait(-15.5+i*.5,5.25+i*.25,-25,-15+i*.5,5.75+i*.25,-16.5,0x53635c,'metal');
+    bait(-5-i*.5,5.25+i*.25,-25,-4.5-i*.5,5.75+i*.25,-16.5,0x53635c,'metal');
+    if(i>0) for(const z of [-24.75,-17.25]) bait(-15+i*.5,5.25+(i-1)*.25,z,-5-i*.5,5.25+i*.25,z+.25,boards[i%4],'wood');
+  }
+  bait(-11.25,7.25,-25,-8.75,7.5,-16.5,0x6c7667,'metal');
   bait(-13.5,3,-17.25,-6.5,4,-16.75,palette.darkTeal,'wood');
   lettering('HOOK & LINE',-10,3.55,-16.742,5.9,.53,'#efdbab',[-10,3.6,-16.88],0,'bold 96px Georgia');
-  shelves(bait,-13.75,-24.25); table(bait,-9.25,-22.5,2.75,1,1,palette.honey);
+  shelves(bait,-13.75,-24.25); table(bait,-9.25,-21.25,2.75,1,1,palette.honey);
+  const loft=onFloor(bait,3);
+  table(loft,-13.75,-19.25,2.25,1,1,palette.honey);
+  loft(-13.5,1.25,-19,-13,1.5,-18.5,0x66867a,'wood');
+  loft(-7.25,.25,-20.25,-6,.75,-18.25,0x7b6950,'wood');
+  loft(-7.25,.75,-20.25,-6,1,-18.25,0x91a192,'wood');
+  loft(-7.25,1,-18.75,-6,1.25,-18.25,palette.cream,'plaster');
   for(let i=0;i<3;i++) {
     let x=-14+i; bait(x,.25,-16.75,x+.75,1.25,-16,0x8c7051,'wood');
     bait(x,.5,-16.75,x+.75,.75,-16,palette.iron,'metal');
@@ -376,12 +464,30 @@ export function buildTown(world: VoxelWorld, scene: THREE.Scene) {
   windowZ(garage,-24,-21,1.5,3.25,6);
   panel(garage,'z',15.25,-26.75,-16.75,.25,4.5,[],tin,'metal');
   for(let z=-26.5;z< -17;z+=.75) if(z< -24 || z>=-21) garage(5.75,.25,z,6.25,4.5,z+.25,0x7c847d,'metal');
-  garage(5.75,4.5,-27,15.75,4.75,-16.5,palette.rust,'metal');
+  // A freestanding parts mezzanine overlooks the tall open motor bay.
+  garage(6,2.5,-26.75,15.5,2.75,-23.5,0x87938b,'metal');
+  for(const x of [6.5,11.25,14.75])garage(x,.25,-24,x+.25,2.5,-23.75,palette.iron,'metal');
+  for(let i=0;i<10;i++) {
+    const z=-18.5-(i+1)*.5,top=.5+i*.25;
+    garage(13.5,Math.max(.25,top-.5),z,15,top,z+.5,0x9d9e88,'metal');
+  }
+  for(const x of [6.75,8.75,11,13.25])garage(x,2.75,-23.75,x+.25,3.5,-23.5,palette.iron,'metal');
+  garage(6.75,3.5,-23.75,13.5,3.75,-23.5,0xc39750,'metal');
+  const garageSide:Opening[]=[[-25,-23,4.5,5.25],[-22,-20,4.5,5.25],[-19,-17.75,4.5,5.25]];
+  panel(garage,'z',6,-26.75,-16.75,4.5,5.25,garageSide,tin,'metal');
+  for(const w of garageSide)windowZ(garage,...w,6);
+  panel(garage,'z',15.25,-26.75,-16.75,4.5,5.25,[],tin,'metal');
+  for(const z of [-26.75,-17])panel(garage,'x',z,6,15.5,4.5,5.25,[],tin,'metal');
+  garage(5.75,5.25,-27,15.75,5.5,-16.5,palette.rust,'metal');
   garage(6.5,3.5,-17,15,4.25,-16.5,0xac583f,'metal');
   lettering('BAY MOTOR WORKS',10.75,3.88,-16.49,7.65,.44,'#f3ddb6',[10.7,3.9,-16.7]);
   garage(7.25,2.75,-17,12.5,3.5,-16.75,0x81928b,'metal');
   garage(6.5,.25,-26,9.75,1,-25.25,palette.red,'metal');
-  shelves(garage,12,-26.25); table(garage,12.5,-22,2,1.5,1,0x876a4e);
+  shelves(garage,12,-26.25); table(garage,9.75,-22,2,1.5,1,0x876a4e);
+  const parts=onFloor(garage,2.75);
+  shelves(parts,7,-26.25);
+  parts(10.25,.25,-26.25,12.25,1,-25.75,palette.red,'metal');
+  parts(10.25,1,-26.25,12.25,1.25,-25.75,palette.iron,'metal');
 
   // The water tank makes the northern end of Main Street recognizable from every block.
   const tower=group('water-tower');
@@ -474,30 +580,6 @@ export function buildTown(world: VoxelWorld, scene: THREE.Scene) {
   mailbox(-12.5,1.75,-1.75,-11.75,2,-1,0x537f7f,'metal');
   mailbox(-12.5,1.5,-1.0,-11.75,1.75,-.75,palette.cream,'metal');
 
-  // Parked district maintenance truck. All bodywork and wheels belong to the same destructible assembly.
-  function pickup(x:number,z:number) {
-    const v=group('maintenance-pickup');
-    for(const dx of [0,1.5]) for(const dz of [.5,3.25]) {
-      v(x+dx,.0,z+dz,x+dx+.5,.75,z+dz+1,0x373e3c,'metal');
-      v(x+dx,.25,z+dz+.25,x+dx+.5,.5,z+dz+.75,0x91958a,'metal');
-    }
-    v(x+.25,.5,z,x+1.75,.75,z+4.75,0x4b5650,'metal');
-    v(x,.75,z,x+2,1.25,z+4.75,0xbe8c43,'metal');
-    v(x,1.25,z,x+2,1.5,z+1.5,0xd3a25d,'metal');
-    v(x,1.25,z+1.5,x+.25,2.25,z+3,0xd1a05c,'metal');
-    v(x+1.75,1.25,z+1.5,x+2,2.25,z+3,0xd1a05c,'metal');
-    v(x+.25,1.5,z+1.5,x+1.75,2.25,z+1.75,0x72989b,'glass');
-    v(x+.25,1.5,z+2.75,x+1.75,2.25,z+3,0x789898,'glass');
-    v(x,2.25,z+1.5,x+2,2.5,z+3,0xd4b17a,'metal');
-    v(x,1.25,z+3,x+.25,1.75,z+4.75,0xc49753,'metal');
-    v(x+1.75,1.25,z+3,x+2,1.75,z+4.75,0xc49753,'metal');
-    v(x,1.25,z+4.5,x+2,1.75,z+4.75,0xc49753,'metal');
-    v(x,.75,z+4.75,x+2,1,z+5,0x9b9d90,'metal');
-    v(x,1,z+4.75,x+.25,1.25,z+5,0xb9543c,'glass');
-    v(x+1.75,1,z+4.75,x+2,1.25,z+5,0xb9543c,'glass');
-  }
-  pickup(-3.5,-14.5);
-
   function scrub(x:number,z:number) {
     const bush=group(`scrub-${x}-${z}`);
     bush(x,0,z,x+1,.5,z+.75,0x6f8351,'foliage');
@@ -575,10 +657,16 @@ export function buildTown(world: VoxelWorld, scene: THREE.Scene) {
   let bellSpeed=0;
   return {
     bell,
+    water,
+    getBellState:()=>({y:bell.y,speed:bellSpeed}),
+    setBellState(state:{y:number;speed:number}) {
+      bell.y=state.y;bellSpeed=state.speed;bellObj.position.copy(bell);
+      accumulated=1;
+    },
     update(dt:number) {
       water.update(dt);
       accumulated+=dt;
-      if(accumulated>.12) {
+      if(dt===0 || accumulated>.12) {
         for(const {mesh,anchor} of decals) mesh.visible=world.solidAt(anchor.x,anchor.y,anchor.z);
         for(const {mesh,a,b} of wires) mesh.visible=world.solidAt(a.x,a.y,a.z)&&world.solidAt(b.x,b.y,b.z);
         accumulated=0;

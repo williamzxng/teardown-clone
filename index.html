@@ -33,6 +33,10 @@
         <button id="controls" class="manual-btn"><span class="keyboard-icon" aria-hidden="true"></span>Controls</button>
         <button id="reset" class="manual-btn" hidden>Reset town</button>
       </div>
+      <div class="checkpoint-actions" id="checkpoint-actions" hidden>
+        <button id="quick-save" class="manual-btn" hidden>Quick save <kbd>F5</kbd></button>
+        <button id="quick-load" class="manual-btn" disabled>Quick load <kbd>F9</kbd></button>
+      </div>
     </section>
     <section class="job" aria-label="Work order"><div class="job-id">WORK ORDER <span>/</span> 001</div><div id="job-copy">Install a walk-up window.</div></section>
     <section class="loadout" aria-label="Tool selection">
@@ -42,9 +46,12 @@
     </section>
     <footer class="foot"><span class="loc"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M13 6.7C13 10 8 15 8 15S3 10 3 6.7a5 5 0 1 1 10 0Z" fill="none" stroke="currentColor" stroke-width="1.5"/><circle cx="8" cy="6.5" r="1.6" fill="currentColor"/></svg> WAIVER BAY <span>/</span> INDUSTRIAL DISTRICT</span><span class="version">BUILD 01.00</span></footer>
     <div id="crosshair" aria-hidden="true"></div>
+    <div id="loader-marker" hidden aria-hidden="true"><svg viewBox="0 0 20 20"><circle cx="10" cy="10" r="7.5"/><path d="m3 8 7 2.5L17 8M10 10.5v7"/></svg><span id="loader-range"></span></div>
+    <div id="driver-hud"><div class="vehicle-name">WHEEL LOADER</div><div class="speed"><b id="driver-speed">0</b><span>KM/H</span><i id="gear">N</i></div></div>
+    <div id="driver-keys"><kbd>W/S</kbd> Drive <kbd>A/D</kbd> Steer <kbd>Space</kbd> Brake <kbd>E</kbd> Exit</div>
     <div id="hint"></div>
     <div id="notice" role="status"></div>
-    <div id="touch-game"><div class="stick"><i></i></div><div class="touch-actions"><button data-action="jump">Jump</button><button data-action="interact" hidden>Ring</button><button data-action="detonate" hidden>Detonate</button><button data-action="fire">Fire</button></div></div>
+    <div id="touch-game"><div class="stick"><i></i></div><div class="touch-actions"><button data-action="jump">Jump</button><button data-action="interact" hidden>Ring</button><button data-action="brake">Brake</button><button data-action="detonate" hidden>Detonate</button><button data-action="fire">Fire</button></div></div>
     <dialog id="guide">
       <div class="guide-head"><span class="job-id">WAIVER BAY PUBLIC WORKS</span><button id="close-guide" class="icon-btn" aria-label="Close controls">×</button></div>
       <h2>FIELD MANUAL<span>.</span></h2>
