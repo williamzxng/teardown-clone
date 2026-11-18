@@ -2,7 +2,7 @@ import * as THREE from 'three'
 import './style.css'
 import {VoxelWorld} from './voxel'
 import {buildTown} from './town'
-import {Toolbelt} from './tools'
+import {Toolbelt,ToolSlot} from './tools'
 import {Player} from './player'
 import {ConstructionTruck} from './truck'
 import {CheckpointStore} from './checkpoint'
@@ -13,13 +13,14 @@ const canvas=el<HTMLCanvasElement>('world')
 type Mode='title'|'playing'|'paused'
 type Town=ReturnType<typeof buildTown>
 type GameCheckpoint={
-  version:1
+  version:1|2
   world:ReturnType<VoxelWorld['captureCheckpoint']>
   water:ReturnType<Town['water']['captureCheckpoint']>
   bell:ReturnType<Town['getBellState']>
   truck:ReturnType<ConstructionTruck['saveState']>
   player:ReturnType<Player['saveState']>
   equipment:ReturnType<Toolbelt['saveState']>
+  props?:ReturnType<Town['props']['saveState']>
   approved:boolean
   selected:number
 }
@@ -133,7 +134,7 @@ function launch(){
     if(truck?.driving)return
     selected=i
     fireHeld=false
-    touchFire.textContent=i===3?'Throw':'Fire'
+    touchFire.textContent=i===ToolSlot.TNT?'Throw':'Fire'
     belt?.select(i)
     markEquipped(i,belt?.charges??0)
   }
@@ -188,18 +189,22 @@ function launch(){
     el<HTMLButtonElement>('quick-load').disabled=!hasSave||checkpointBusy
   }
   function capture():GameCheckpoint{
-    return {version:1,world:world.captureCheckpoint(),water:town.water.captureCheckpoint(),bell:town.getBellState(),
+    return {version:2,world:world.captureCheckpoint(),water:town.water.captureCheckpoint(),bell:town.getBellState(),props:town.props.saveState(),
       truck:truck.saveState(),player:player.saveState(),equipment:belt.saveState(),approved,selected}
   }
   function applyCheckpoint(data:GameCheckpoint){
-    if(data.version!==1||!Number.isInteger(data.selected)||!toolNames[data.selected])throw Error('Unknown checkpoint')
+    const previousSlots=[ToolSlot.Sledgehammer,ToolSlot.Shotgun,ToolSlot.RPG,ToolSlot.TNT,ToolSlot.Pistol,ToolSlot.Pistol,ToolSlot.Sledgehammer]
+    const slot=data.version===1?previousSlots[data.selected]:data.selected
+    if((data.version!==1&&data.version!==2)||!Number.isInteger(slot)||!toolNames[slot])throw Error('Unknown checkpoint')
     setUpTown()
     world.restoreCheckpoint(data.world)
     town.water.restoreCheckpoint(data.water)
+    if(data.version===2&&data.props)town.props.restoreState(data.props)
+    else town.props.fitLegacyTown()
     town.setBellState(data.bell)
     town.update(0)
     player.restoreState(data.player)
-    select(data.selected)
+    select(slot)
     belt.restoreState(data.equipment)
     truck.restoreState(data.truck)
     truck.setMuted(muted)
@@ -262,7 +267,7 @@ function launch(){
     if(!isTouch && canvas.requestPointerLock){
       try{const pending=canvas.requestPointerLock();if(pending)pending.catch(()=>{})}catch{}
     }
-    if(!hasOpened)showNotice(isTouch?'Drag to look · Left stick to move':'WASD to move   ·   Click to use tool   ·   1–7 to switch',4)
+    if(!hasOpened)showNotice(isTouch?'Drag to look · Left stick to move':'WASD to move   ·   Click to use tool   ·   1–5 to switch',4)
     hasOpened=true
   }
   function pauseGame(){
@@ -348,7 +353,7 @@ function launch(){
   const controls=isTouch?[
     ['Move','Left stick'],['Look','Drag the scene'],['Select tool','Tap equipment'],['Use tool / Throw TNT','Fire / Throw'],['Detonate TNT','Detonate'],['Jump','Jump'],['Ring service bell','Ring'],['Enter / Exit loader','Drive / Exit'],['Drive and steer','Left stick'],['Quick save / load','Pause menu']
   ]:[
-    ['Move / Sprint','W A S D / Shift'],['Look','Mouse'],['Jump / Vehicle brake','Space'],['Select tool','1 – 7 / Wheel'],['Use tool / Throw TNT','Left click'],['Detonate TNT','Right click / F'],['Ring bell / Enter or exit loader','E'],['Drive / Steer','W S / A D'],['Quick save / Quick load','F5 / F9'],['Pause','Esc']
+    ['Move / Sprint','W A S D / Shift'],['Look','Mouse'],['Jump / Vehicle brake','Space'],['Select tool','1 – 5 / Wheel'],['Use tool / Throw TNT','Left click'],['Detonate TNT','Right click / F'],['Ring bell / Enter or exit loader','E'],['Drive / Steer','W S / A D'],['Quick save / Quick load','F5 / F9'],['Pause','Esc']
   ]
   el('keys').innerHTML=controls.map(([key,value])=>'<div><dt>'+key+'</dt><dd>'+value+'</dd></div>').join('')
   el('controls').addEventListener('click',()=>guide.showModal())
@@ -362,7 +367,7 @@ function launch(){
     if(e.button===2){e.preventDefault();belt.detonate();return}
     if(e.button!==0)return
     belt.use()
-    fireHeld=selected!==3
+    fireHeld=selected!==ToolSlot.TNT
   })
   addEventListener('pointerup',e=>{if(e.button===0)fireHeld=false})
   document.addEventListener('mousemove',e=>{
@@ -430,7 +435,7 @@ function launch(){
       if(mode!=='playing')return
       if(button.dataset.action==='brake'){touchBraking=true;button.setPointerCapture(e.pointerId);return}
       if(button.dataset.action==='jump')jumpQueued=true
-      else if(button.dataset.action==='fire'){belt.use();fireHeld=selected!==3}
+      else if(button.dataset.action==='fire'){belt.use();fireHeld=selected!==ToolSlot.TNT}
       else if(button.dataset.action==='detonate')belt.detonate()
       else interact()
     })
@@ -458,6 +463,7 @@ function launch(){
       if(fireHeld)belt.use()
       belt.update(dt,!truck.driving&&player.moving)
       world.update(dt)
+      if(Math.abs(truck.speed)>.65)town.props.hitByVehicle(truck)
       town.update(dt)
       const removal=belt.removed+truck.removed
       if(removal!==lastRemoval){shadowTime=3;shadowDelay=0;lastRemoval=removal}
@@ -480,7 +486,7 @@ function launch(){
       }
       if(atTruck)message=isTouch?'Wheel loader':'[ E ]   Drive wheel loader'
       else if(atBell)message=isTouch?'Ring the service bell':'[ E ]   Ring service bell'
-      else if(!truck.driving&&selected===3&&!isTouch)message='Left click · Throw TNT    /    Right click · Detonate'
+      else if(!truck.driving&&selected===ToolSlot.TNT&&!isTouch)message='Left click · Throw TNT    /    Right click · Detonate'
       const distance=truck.position.distanceTo(player.feet)
       if(!truck.driving&&!atTruck&&distance<30){
         projected.copy(truck.position);projected.y+=3.45

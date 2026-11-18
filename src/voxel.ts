@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 
-export type MaterialKind = 'brick' | 'wood' | 'glass' | 'metal' | 'plaster' | 'stone' | 'foliage';
+export type MaterialKind = 'brick' | 'wood' | 'glass' | 'metal' | 'plaster' | 'stone' | 'foliage' | 'ceramic' | 'paper';
+export interface Impact { velocity: THREE.Vector3; side?: number; }
 
 export const VOXEL_SIZE = 0.25;
 const SIZE = VOXEL_SIZE;
@@ -27,7 +28,7 @@ const faces: Face[] = [
   { normal: [0,0,-1], corners: [[0,0,0],[0,1,0],[1,1,0],[1,0,0]], step: -Z_STEP, shade: 0.95, tangents: [0,1] },
 ];
 const AXIS_STEPS = [1, Y_STEP, Z_STEP];
-const toughness: Record<MaterialKind,number> = { brick: .73, wood: .44, glass: .18, metal: .94, plaster: .45, stone: .88, foliage: .26 };
+const toughness: Record<MaterialKind,number> = { brick: .73, wood: .44, glass: .18, metal: .94, plaster: .45, stone: .88, foliage: .26, ceramic: .14, paper: .09 };
 
 interface Surface { color: THREE.Color; material: MaterialKind; group: string; }
 interface RayHit { point: THREE.Vector3; normal: THREE.Vector3; material: MaterialKind; }
@@ -42,6 +43,8 @@ interface FallingPiece {
 }
 interface Fragment {
   slot: number;
+  material: MaterialKind;
+  age: number;
   position: THREE.Vector3;
   velocity: THREE.Vector3;
   size: THREE.Vector3;
@@ -56,12 +59,14 @@ interface CellSnapshot { keys: Float64Array; surfaces: Uint32Array; }
 interface FragmentSnapshot {
   position: Triple; velocity: Triple; size: Triple; rotation: Triple; spin: Triple; tint: Triple;
   bounces: number; support: number | null; asleep: boolean;
+  material?: MaterialKind; age?: number;
 }
 interface RubbleSnapshot { next: number; slots: FragmentSnapshot[]; }
 interface SectionSnapshot {
   cells: CellSnapshot; origin: Triple; position: Triple; rotation: Triple;
   velocity: Triple; spin: Triple; probes: Triple[];
 }
+interface FractureImpulse { center: Triple; velocity: Triple; radius: number; }
 export interface WorldCheckpoint {
   version: 1;
   cells: CellSnapshot;
@@ -71,6 +76,7 @@ export interface WorldCheckpoint {
   falling: SectionSnapshot[];
   rubble: RubbleSnapshot;
   rubbleGroup: number;
+  impulses?: FractureImpulse[];
 }
 
 const xyz = (v: THREE.Vector3 | THREE.Euler): Triple => [v.x, v.y, v.z];
@@ -80,7 +86,25 @@ const triple = (v: unknown): v is Triple => Array.isArray(v) && v.length === 3 &
 const fragmentDimensions: Record<MaterialKind, Triple> = {
   brick: [.57,.22,.29], wood: [.95,.13,.26], glass: [.39,.043,.21], metal: [.67,.09,.37],
   plaster: [.45,.13,.28], stone: [.49,.32,.40], foliage: [.34,.17,.30],
+  ceramic: [.14,.034,.10], paper: [.17,.015,.125],
 };
+
+interface Motion { density: number; gravity: number; drag: number; rebound: number; grip: number; flutter: number; }
+const motion: Record<MaterialKind,Motion> = {
+  brick:    {density:1.9,gravity:13.2,drag:.055,rebound:.25,grip:7.5,flutter:0},
+  wood:     {density:.68,gravity:12.8,drag:.25, rebound:.31,grip:5.8,flutter:0},
+  glass:    {density:2.3,gravity:12.4,drag:.32, rebound:.18,grip:4.8,flutter:0},
+  metal:    {density:2.9,gravity:13.1,drag:.19, rebound:.40,grip:4.3,flutter:0},
+  plaster:  {density:1.1,gravity:12.8,drag:.28, rebound:.15,grip:9.2,flutter:0},
+  stone:    {density:2.6,gravity:13.4,drag:.035,rebound:.22,grip:7.8,flutter:0},
+  foliage:  {density:.22,gravity:7.2, drag:1.5, rebound:.11,grip:9,  flutter:2.5},
+  ceramic:  {density:1.8,gravity:12.3,drag:.29, rebound:.38,grip:4.5,flutter:0},
+  paper:    {density:.12,gravity:4.7, drag:1.7, rebound:.04,grip:12, flutter:5.1},
+};
+
+function inertia(material: MaterialKind,size: THREE.Vector3) {
+  return THREE.MathUtils.clamp(Math.pow(size.x*size.y*size.z*motion[material].density/.018,.22),.44,1.8);
+}
 
 function fragmentGeometry() {
   const points: Triple[] = [[-.5,-.5,-.5],[.5,-.5,-.5],[.5,-.5,.5],[-.5,-.5,.5],[-.5,.5,-.5],[.5,.5,-.5],[-.5,.5,.5],[.16,.5,.5],[.5,.5,.12],[.5,.17,.5]];
@@ -155,42 +179,67 @@ class RubbleField {
     for(const p of atop)this.wake(p);
   }
 
-  scatter(center: THREE.Vector3,radius: number) {
-    // Only nearby sleeping pieces are examined, once per explosion.
-    const reach=radius*1.35, near: Fragment[]=[];
+  private launchVelocity(out: THREE.Vector3,position: THREE.Vector3,center: THREE.Vector3,impact: Impact,mass: number) {
+    const speed=Math.min(17,impact.velocity.length());
+    let dx=impact.velocity.x,dz=impact.velocity.z,planar=Math.hypot(dx,dz);
+    if(planar<.12){
+      // A dropped dish spreads away from its contact patch in every horizontal direction.
+      dx=position.x-center.x;dz=position.z-center.z;planar=Math.hypot(dx,dz);
+      if(planar<.001){const angle=rand(0,Math.PI*2);dx=Math.cos(angle);dz=Math.sin(angle);planar=1;}
+    }
+    dx/=planar;dz/=planar;
+    const lateral=(position.x-center.x)*-dz+(position.z-center.z)*dx;
+    const side=Math.sign(lateral+(impact.side??0)*.66+rand(-.42,.42))||1;
+    const forward=speed*rand(.36,.93)/mass, sideways=side*speed*rand(.21,.74)/Math.sqrt(mass);
+    return out.set(dx*forward-dz*sideways,Math.max(.12,impact.velocity.y*.28)+speed*rand(.17,.62)/Math.sqrt(mass),dz*forward+dx*sideways);
+  }
+
+  scatter(center: THREE.Vector3,radius: number,impact?: Impact) {
+    const reach=radius*(impact?1:1.35), near: Fragment[]=[];
     for(let z=Math.floor((center.z-reach)/BIN_SIZE);z<=Math.floor((center.z+reach)/BIN_SIZE);z++){
       for(let x=Math.floor((center.x-reach)/BIN_SIZE);x<=Math.floor((center.x+reach)/BIN_SIZE);x++){
         const pieces=this.bins.get(pack(x,0,z));
         if(pieces)for(const p of pieces)if(p.position.distanceToSquared(center)<reach*reach)near.push(p);
       }
     }
+    // Truck sweeps only upend settled rubble. Explosions also redirect airborne fragments.
+    if(!impact)for(const p of this.moving)if(p.position.distanceToSquared(center)<reach*reach)near.push(p);
     for(const p of near){
       this.wake(p);
-      p.velocity.copy(p.position).sub(center).normalize().multiplyScalar(rand(1.5,4.8));
-      p.velocity.y=rand(1.8,4.4); p.spin.set(rand(-4,4),rand(-4,4),rand(-3,3));
+      const mass=inertia(p.material,p.size);
+      if(impact)this.launchVelocity(p.velocity,p.position,center,impact,mass);
+      else{
+        p.velocity.copy(p.position).sub(center).normalize().multiplyScalar(rand(1.5,4.8)/mass);
+        p.velocity.y=rand(1.8,4.4)/Math.sqrt(mass);
+      }
+      p.spin.set(rand(-5,5),rand(-4,4),rand(-6,6)).multiplyScalar(1/mass);
     }
   }
 
-  spawn(key: number,surface: Surface,center: THREE.Vector3,blast: boolean,normal: THREE.Vector3) {
+  spawn(position: THREE.Vector3,surface: Pick<Surface,'material'|'color'>,center: THREE.Vector3,blast: boolean,normal: THREE.Vector3,impact?:Impact) {
     const slot=this.nextSlot;
     this.nextSlot=(slot+1)%FRAGMENT_LIMIT;
     const old=this.slots[slot];
     if(old){this.wake(old);this.moving.delete(old);}
-    const position=new THREE.Vector3((xOf(key)+.5)*SIZE,(yOf(key)+.5)*SIZE,(zOf(key)+.5)*SIZE);
     const dimensions=fragmentDimensions[surface.material];
-    // Most fragments drop close to the breach. Occasional heavy pieces skip into the street.
-    const heavy=blast && Math.random()<.27;
-    const scale=blast ? (heavy?rand(1.14,1.62):rand(.64,1.07)) : rand(.32,.71);
+    const fragile=surface.material==='ceramic'||surface.material==='paper';
+    const hard=blast||(impact && impact.velocity.lengthSq()>12);
+    const heavy=hard && Math.random()<.24;
+    const scale=fragile ? rand(.46,1.13) : heavy ? rand(1.08,1.61) : hard ? rand(.33,1.0) : rand(.32,.71);
     const size=new THREE.Vector3(dimensions[0]*rand(.85,1.20),dimensions[1]*rand(.85,1.18),dimensions[2]*rand(.78,1.13)).multiplyScalar(scale);
+    const mass=inertia(surface.material,size);
     const velocity=position.clone().sub(center);
     velocity.y=0; velocity.addScaledVector(normal,rand(.7,2.5)); velocity.x+=rand(-.8,.8);velocity.z+=rand(-.8,.8);
-    velocity.normalize().multiplyScalar(blast ? (Math.random()<.28?rand(3.4,6.1):rand(.55,2.6)) : rand(.4,1.6));
-    velocity.y=blast ? rand(1.1,5.5) : rand(.6,2.4);
-    const p: Fragment={slot,position,velocity,size,rotation:new THREE.Euler(rand(-.8,.8),rand(-Math.PI,Math.PI),rand(-.8,.8),'YXZ'),
-      spin:new THREE.Vector3(rand(-8,8),rand(-6,6),rand(-7,7)),bounces:0,support:null,bin:null};
+    velocity.normalize().multiplyScalar((blast ? (Math.random()<.28?rand(3.4,7.4):rand(.55,3.2)) : rand(.4,1.6))/Math.sqrt(mass));
+    velocity.y=(blast ? rand(1.1,6.3) : rand(.6,2.1))/Math.sqrt(mass);
+    if(impact)this.launchVelocity(velocity,position,center,impact,mass);
+    const p: Fragment={slot,material:surface.material,age:0,position,velocity,size,rotation:new THREE.Euler(rand(-.8,.8),rand(-Math.PI,Math.PI),rand(-.8,.8),'YXZ'),
+      spin:new THREE.Vector3(rand(-8,8),rand(-6,6),rand(-7,7)).multiplyScalar((hard?1.22:1)/Math.sqrt(mass)),bounces:0,support:null,bin:null};
     this.slots[slot]=p;this.moving.add(p);this.matrix(p);
     this.mesh.count=this.slots.length;
-    this.mesh.setColorAt(slot,this.shade.copy(surface.color).multiplyScalar(rand(.86,1.10)));
+    this.shade.copy(surface.color);
+    if(surface.material==='ceramic' && Math.random()<.23)this.shade.lerp(new THREE.Color(0xf1dfc4),.56);
+    this.mesh.setColorAt(slot,this.shade.multiplyScalar(rand(.86,1.10)));
     this.mesh.instanceMatrix.needsUpdate=true;this.mesh.instanceColor!.needsUpdate=true;
   }
 
@@ -222,21 +271,37 @@ class RubbleField {
     const steps=Math.max(1,Math.ceil(dt/.025)),step=dt/steps;
     for(const p of this.moving){
       const pos=p.position,v=p.velocity;
+      const response=motion[p.material],mass=inertia(p.material,p.size);
       for(let i=0;i<steps;i++){
+        p.age+=step;
+        const air=Math.max(0,1-response.drag*step/Math.sqrt(mass));
+        v.multiplyScalar(air);p.spin.multiplyScalar(1-Math.min(.2,response.drag*step*.35));
+        if(response.flutter){
+          v.x+=Math.sin(p.age*6.8+p.slot)*response.flutter*step;
+          v.z+=Math.cos(p.age*4.7+p.slot)*response.flutter*step;
+          p.spin.z+=Math.cos(p.age*5.7+p.slot)*response.flutter*step;
+        }
         const nextX=pos.x+v.x*step,nextZ=pos.z+v.z*step;
-        if(this.occupied(nextX,pos.y,pos.z))v.x*=-.3;else pos.x=nextX;
-        if(this.occupied(pos.x,pos.y,nextZ))v.z*=-.3;else pos.z=nextZ;
-        v.y-=13.8*step;
+        if(this.occupied(nextX,pos.y,pos.z)){p.spin.z+=v.x*.24;v.x*=-response.rebound;}else pos.x=nextX;
+        if(this.occupied(pos.x,pos.y,nextZ)){p.spin.x-=v.z*.24;v.z*=-response.rebound;}else pos.z=nextZ;
+        v.y-=response.gravity*step;
         const half=p.size.y*.5,oldBottom=pos.y-half;
         let nextY=pos.y+v.y*step;
         p.rotation.x+=p.spin.x*step;p.rotation.y+=p.spin.y*step;p.rotation.z+=p.spin.z*step;
-        if(v.y>0 && this.occupied(pos.x,nextY+half,pos.z)){v.y*=-.23;nextY=pos.y;}
+        if(v.y>0 && this.occupied(pos.x,nextY+half,pos.z)){v.y*=-response.rebound;nextY=pos.y;}
         if(v.y<=0){
           const floor=this.groundUnder(p,oldBottom,nextY-half);
           if(nextY-half<=floor.height){
             pos.y=floor.height+half;
-            if(p.bounces<2 && -v.y>1.7){
-              p.bounces++;v.y*=-rand(.20,.35);v.x*=.53;v.z*=.53;p.spin.multiplyScalar(.51);continue;
+            if(p.bounces<3 && -v.y*response.rebound>.63){
+              p.bounces++;v.y*=-response.rebound*rand(.83,1.1);v.x*=.69;v.z*=.69;
+              p.spin.multiplyScalar(.46);p.spin.x+=v.z*.58;p.spin.z-=v.x*.58;continue;
+            }
+            if(Math.hypot(v.x,v.z)>.37){
+              const friction=Math.exp(-response.grip*step);
+              v.x*=friction;v.z*=friction;v.y=0;p.spin.multiplyScalar(friction);
+              const flat=1-Math.exp(-step*15);p.rotation.x*=1-flat;p.rotation.z*=1-flat;
+              continue;
             }
             // Stop on a broad face. The yaw and gentle lean keep the heap irregular.
             p.rotation.x=rand(-.055,.055);p.rotation.z=rand(-.06,.06);v.set(0,0,0);
@@ -260,7 +325,7 @@ class RubbleField {
         return {
           position: xyz(p.position), velocity: xyz(p.velocity), size: xyz(p.size), rotation: xyz(p.rotation),
           spin: xyz(p.spin), tint: [this.shade.r, this.shade.g, this.shade.b], bounces: p.bounces,
-          support: p.support, asleep: p.bin !== null,
+          support: p.support, asleep: p.bin !== null, material:p.material, age:p.age,
         };
       }),
     };
@@ -270,7 +335,7 @@ class RubbleField {
     this.slots.length=0;this.moving.clear();this.bins.clear();this.supports.clear();
     this.nextSlot=saved.next;
     saved.slots.forEach((f,slot) => {
-      const p:Fragment={slot,position:new THREE.Vector3(...f.position),velocity:new THREE.Vector3(...f.velocity),
+      const p:Fragment={slot,material:f.material??'brick',age:f.age??0,position:new THREE.Vector3(...f.position),velocity:new THREE.Vector3(...f.velocity),
         size:new THREE.Vector3(...f.size),rotation:new THREE.Euler(...f.rotation,'YXZ'),spin:new THREE.Vector3(...f.spin),
         bounces:f.bounces,support:f.support,bin:f.asleep?binAt(f.position[0],f.position[2]):null};
       this.slots.push(p);
@@ -292,6 +357,10 @@ class RubbleField {
 }
 
 export class VoxelWorld {
+  props?: {
+    raycast(origin:THREE.Vector3,dir:THREE.Vector3,max:number):RayHit|null;
+    damage(center:THREE.Vector3,radius:number,strength:number,impact?:Impact):number;
+  };
   private readonly cells = new Map<number, Surface>();
   private readonly chunks = new Map<number, Chunk>();
   private readonly dirty = new Set<number>();
@@ -299,6 +368,7 @@ export class VoxelWorld {
   private readonly foundations = new Map<string, number>();
   private readonly supportSeeds = new Map<string, Set<number>>();
   private readonly falling: FallingPiece[] = [];
+  private readonly impulses: FractureImpulse[]=[];
   private readonly materials = [
     new THREE.MeshLambertMaterial({ vertexColors: true }),
     new THREE.MeshLambertMaterial({ vertexColors: true, transparent: true, opacity: .52, depthWrite: false }),
@@ -360,6 +430,15 @@ export class VoxelWorld {
   }
 
   raycast(origin: THREE.Vector3, direction: THREE.Vector3, max: number): RayHit | null {
+    const voxel=this.voxelRay(origin,direction,max);
+    if(!this.props || direction.lengthSq()===0 || max<0)return voxel;
+    const reach=voxel?Math.min(max,origin.distanceTo(voxel.point)):max;
+    const unit=Math.abs(direction.lengthSq()-1)<1e-8?direction:direction.clone().normalize();
+    const prop=this.props.raycast(origin,unit,reach);
+    return prop && origin.distanceToSquared(prop.point)<=(reach+.00001)**2 ? prop : voxel;
+  }
+
+  private voxelRay(origin: THREE.Vector3, direction: THREE.Vector3, max: number): RayHit | null {
     const length = direction.length();
     if (!length || max < 0) return null;
     const dx = direction.x / length, dy = direction.y / length, dz = direction.z / length;
@@ -451,12 +530,26 @@ export class VoxelWorld {
     this.dirty.clear();
   }
 
-  damage(center: THREE.Vector3, radius: number, strength = 1): number {
+  emitPropFragments(position:THREE.Vector3,material:MaterialKind,color:number,count:number,velocity?:THREE.Vector3) {
+    const surface={material,color:new THREE.Color(color)},normal=new THREE.Vector3();
+    const impact=velocity && velocity.lengthSq()>.05?{velocity:velocity.clone().clampLength(0,7)}:undefined;
+    for(let i=0;i<Math.min(14,Math.max(0,Math.round(count)));i++){
+      const origin=position.clone().add(new THREE.Vector3(rand(-.09,.09),rand(.01,.075),rand(-.09,.09)));
+      this.fragments.spawn(origin,surface,position,false,normal,impact);
+    }
+  }
+
+  pushDebris(center:THREE.Vector3,radius:number,impact:Impact){
+    if(impact.velocity.lengthSq()>1)this.fragments.scatter(center,radius,impact);
+  }
+
+  damage(center: THREE.Vector3, radius: number, strength = 1,impact?:Impact): number {
     if (radius <= 0 || strength <= 0) return 0;
     let removed = 0;
     const chipCandidates: { k: number; surface: Surface }[] = [];
-    const blast=radius>=1;
-    const chipCount=blast?Math.min(165,Math.ceil(32+radius*30)):Math.max(2,Math.ceil(6*radius));
+    const blast=radius>=1 && !impact;
+    const speed=impact?impact.velocity.length():0;
+    const chipCount=blast?Math.min(165,Math.ceil(32+radius*30)):impact?Math.min(27,Math.ceil(3+speed*2.1)):Math.max(2,Math.ceil(6*radius));
     const normal=new THREE.Vector3();
     for(const axis of ['x','y','z'] as const){
       this.temp.copy(center);this.temp[axis]-=.14;
@@ -488,12 +581,26 @@ export class VoxelWorld {
         }
       }
     }
-    const amount=Math.min(chipCandidates.length,Math.ceil(removed * (blast ? .47 : .35)));
+    if(impact && removed && speed>2)this.fragments.scatter(center,radius*1.2,impact);
+    if(removed && (blast || speed>2)){
+      const push=impact?impact.velocity.clone().multiplyScalar(.62):normal.clone().multiplyScalar(radius*1.3);
+      if(blast)push.y+=radius*.70;
+      this.impulses.push({center:xyz(center),velocity:xyz(push),radius});
+      if(this.impulses.length>24)this.impulses.shift();
+    }
+    const amount=Math.min(chipCandidates.length,Math.ceil(removed*(impact ? .72 : blast ? .47 : .35)));
+    let extra=0;
     for(let i=0;i<amount;i++){
       const {k,surface}=chipCandidates[i];
-      this.fragments.spawn(k,surface,center,blast,normal);
+      const origin=new THREE.Vector3((xOf(k)+.5)*SIZE,(yOf(k)+.5)*SIZE,(zOf(k)+.5)*SIZE);
+      this.fragments.spawn(origin,surface,center,blast,normal,impact);
+      if((surface.material==='ceramic'||surface.material==='paper') && extra<24){
+        const pieces=(surface.material==='ceramic'?5:3);
+        this.emitPropFragments(origin,surface.material,surface.color.getHex(),pieces,impact?.velocity);
+        extra+=pieces;
+      }
     }
-    return removed;
+    return removed+(this.props?.damage(center,radius,strength,impact)??0);
   }
 
   private checkSupports() {
@@ -546,31 +653,52 @@ export class VoxelWorld {
       }
       probes.push(new THREE.Vector3((xOf(bestK)+.5)*SIZE, (yOf(bestK)+.5)*SIZE, (zOf(bestK)+.5)*SIZE).sub(origin));
     }
-    const velocity = new THREE.Vector3((Math.random()-.5)*.8, -.25, (Math.random()-.5)*.8);
-    const spin = new THREE.Vector3(.3 + Math.random()*.45, (Math.random()-.5)*.23, (Math.random()-.5)*.8);
+    const extent=max.clone().sub(min), lever=Math.max(.45,extent.length());
+    const velocity = new THREE.Vector3(rand(-.35,.35),-.25,rand(-.35,.35));
+    const spin = new THREE.Vector3(rand(-1,1),rand(-.25,.25),rand(-1,1)).multiplyScalar(Math.min(1.3,.25+extent.y/lever));
+    // A blow near one end turns the section around its centre of mass. Large spans resist the same blow.
+    for(const impact of this.impulses){
+      const hit=new THREE.Vector3(...impact.center), nearest=hit.clone().clamp(min,max);
+      const weight=Math.max(0,1-hit.distanceTo(nearest)/(impact.radius+SIZE))/(1+Math.cbrt(keys.size)*.38);
+      if(!weight)continue;
+      const push=new THREE.Vector3(...impact.velocity).multiplyScalar(weight);
+      velocity.add(push);spin.add(nearest.sub(origin).cross(push).multiplyScalar(3/(lever*lever)));
+    }
+    velocity.clampLength(0,5.8);spin.clampLength(0,2.6);
     this.falling.push({mesh, cells:cluster, origin, velocity, spin, probes});
   }
 
-  private settle(piece: FallingPiece) {
+  private settle(piece: FallingPiece,contact:THREE.Vector3) {
     const group = `rubble-${++this.rubbleGroup}`;
     const reused = new Map<Surface, Surface>();
     let minY = Infinity;
+    const slam=Math.max(0,-piece.velocity.y-2.4);
+    const breakLimit=slam>0?Math.min(22,Math.floor(Math.sqrt(piece.cells.size)*slam*.26)):0;
+    let broken=0;
     for (const [key, original] of piece.cells) {
       this.temp.set((xOf(key)+.5)*SIZE, (yOf(key)+.5)*SIZE, (zOf(key)+.5)*SIZE).sub(piece.origin).applyQuaternion(piece.mesh.quaternion).add(piece.mesh.position);
       const x = Math.floor(this.temp.x / SIZE), y = Math.max(0,Math.floor(this.temp.y / SIZE)), z = Math.floor(this.temp.z / SIZE);
+      if(broken<breakLimit && this.temp.distanceToSquared(contact)<2.4 && Math.random()<.32){
+        const lateral=this.temp.clone().sub(piece.mesh.position).setY(0);
+        if(lateral.lengthSq()<.02)lateral.set(rand(-1,1),0,rand(-1,1));
+        lateral.normalize().multiplyScalar(Math.min(7,slam*.80)).addScaledVector(piece.velocity,.20).setY(.4);
+        this.fragments.spawn(this.temp.clone().setY(Math.max(.08,this.temp.y)),original,contact,false,lateral,{velocity:lateral});
+        broken++;continue;
+      }
       if (this.cells.has(pack(x, y, z))) continue;
       let surface = reused.get(original);
       if (!surface) { surface = { ...original, group }; reused.set(original, surface); }
       this.write(x, y, z, surface);
       minY = Math.min(minY, y);
     }
-    this.foundations.set(group, minY);
+    if(Number.isFinite(minY))this.foundations.set(group, minY);
     this.scene.remove(piece.mesh);
     piece.mesh.geometry.dispose();
   }
 
   update(dt: number): void {
     if (this.supportSeeds.size) this.checkSupports();
+    this.impulses.length=0;
     for (let i = this.falling.length-1; i >= 0; i--) {
       const piece = this.falling[i], mesh = piece.mesh;
       piece.velocity.y -= 14 * dt;
@@ -581,7 +709,7 @@ export class VoxelWorld {
         this.temp.copy(probe).applyQuaternion(mesh.quaternion).add(mesh.position);
         if (this.temp.y < SIZE*.5 || this.solidAt(this.temp.x, this.temp.y-.11, this.temp.z)) { landed = true; break; }
       }
-      if (landed) { this.settle(piece); this.falling.splice(i,1); }
+      if (landed) { this.settle(piece,this.temp.clone()); this.falling.splice(i,1); }
     }
     this.fragments.update(dt);
     if (this.dirty.size) this.flush();
@@ -614,6 +742,7 @@ export class VoxelWorld {
       version: 1, cells, palette, falling, rubble: this.fragments.captureCheckpoint(), rubbleGroup: this.rubbleGroup,
       foundations: [...this.foundations].filter(([name]) => groups.has(name)),
       supportSeeds: [...this.supportSeeds].map(([name, seeds]) => [name, Float64Array.from(seeds)]),
+      impulses:this.impulses.map(i=>({center:[...i.center],velocity:[...i.velocity],radius:i.radius})),
     };
   }
 
@@ -649,15 +778,19 @@ export class VoxelWorld {
     for(const [name,base] of saved.foundations)if(typeof name!=='string'||!Number.isSafeInteger(base))invalid();
     for(const [name,seeds] of saved.supportSeeds)if(typeof name!=='string'||!(seeds instanceof Float64Array)||!seeds.every(validKey))invalid();
     const rubble=saved.rubble;
+    if(saved.impulses && (!Array.isArray(saved.impulses)||saved.impulses.length>24||!saved.impulses.every(i=>triple(i.center)&&triple(i.velocity)&&Number.isFinite(i.radius)&&i.radius>0)))invalid();
     if(!rubble || !Array.isArray(rubble.slots) || rubble.slots.length>FRAGMENT_LIMIT || !Number.isInteger(rubble.next) ||
       rubble.next<0 || rubble.next>=FRAGMENT_LIMIT || (rubble.slots.length<FRAGMENT_LIMIT && rubble.next!==rubble.slots.length))invalid();
     for(const f of rubble.slots)if(!f || ![f.position,f.velocity,f.size,f.rotation,f.spin,f.tint].every(triple) ||
-      !Number.isInteger(f.bounces) || typeof f.asleep!=='boolean' || (f.support!==null && !Number.isSafeInteger(f.support)))invalid();
+      !Number.isInteger(f.bounces) || typeof f.asleep!=='boolean' || (f.support!==null && !Number.isSafeInteger(f.support)) ||
+      (f.material!==undefined&&!Object.hasOwn(motion,f.material))||(f.age!==undefined&&!Number.isFinite(f.age)))invalid();
 
     for(const chunk of this.chunks.values())if(chunk.mesh){chunk.mesh.removeFromParent();chunk.mesh.geometry.dispose();}
     for(const p of this.falling){p.mesh.removeFromParent();p.mesh.geometry.dispose();}
     this.chunks.clear();this.cells.clear();this.dirty.clear();this.surfaces.clear();this.falling.length=0;
     this.foundations.clear();this.supportSeeds.clear();this.rubbleGroup=saved.rubbleGroup;
+    this.impulses.length=0;
+    for(const i of saved.impulses??[])this.impulses.push({center:[...i.center],velocity:[...i.velocity],radius:i.radius});
     for(const s of palette)this.surfaces.set(`${s.color.getHex()}/${s.material}/${s.group}`,s);
     for(const [name,base] of saved.foundations)this.foundations.set(name,base);
     for(const [name,seeds] of saved.supportSeeds)this.supportSeeds.set(name,new Set(seeds));

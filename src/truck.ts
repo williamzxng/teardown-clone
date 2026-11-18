@@ -12,6 +12,7 @@ interface TruckSnapshot {
   position:[number,number,number]; facing:number; speed:number; driving:boolean; turn:number;
   wheels:number; fall:number; jolt:number; pushX:number; pushZ:number; pressure:number; removed:number;
   clock:number; impactKeep:number; rampPitch:number; rampRoll:number;
+  yawKick?:number; impactLean?:number; sweepTime?:number;
 }
 
 // Bake the small rivets, paint panels and tread blocks into a handful of draw calls.
@@ -141,6 +142,7 @@ class Diesel {
   private muted=false;
   private paused=false;
   private target=0;
+  private lastImpact=-1;
   start() {
     if(typeof AudioContext==='undefined')return;
     if(!this.context){
@@ -163,6 +165,17 @@ class Diesel {
     this.volume();
   }
   private volume(){if(this.context)this.gain!.gain.setTargetAtTime(this.muted||this.paused?0:this.target,this.context.currentTime,.065);}
+  hit(speed:number,side:number) {
+    const ctx=this.context;
+    if(!ctx||this.muted||this.paused||speed<2.8||ctx.currentTime-this.lastImpact<.14)return;
+    const t=ctx.currentTime,load=clamp(speed/10,0,1);
+    this.lastImpact=t;
+    const tone=ctx.createOscillator(),gain=ctx.createGain(),pan=ctx.createStereoPanner();
+    tone.type='triangle';tone.frequency.setValueAtTime(126+load*42,t);tone.frequency.exponentialRampToValueAtTime(37,t+.17);
+    gain.gain.setValueAtTime(.015+load*.12,t);gain.gain.exponentialRampToValueAtTime(.0001,t+.22);
+    pan.pan.value=clamp(side*.55,-1,1);tone.connect(gain);gain.connect(pan);pan.connect(ctx.destination);
+    tone.onended=()=>{tone.disconnect();gain.disconnect();pan.disconnect();};tone.start(t);tone.stop(t+.23);
+  }
   setMuted(b:boolean){this.muted=b;this.volume();}
   setPaused(b:boolean){this.paused=b;this.volume();}
   dispose(){
@@ -200,6 +213,10 @@ export class ConstructionTruck {
   private pressure=0;
   private clock=0;
   private impactKeep=0;
+  private yawKick=0;
+  private impactLean=0;
+  private sweepTime=0;
+  private readonly impulse=new THREE.Vector3();
   private cameraReady=false;
   private rampPitch=0;
   private rampRoll=0;
@@ -319,14 +336,36 @@ export class ConstructionTruck {
   }
   private cut(px:number,pz:number,yaw:number) {
     const s=Math.sin(yaw),c=Math.cos(yaw);
-    const z=this.contact.z;
-    let removed=0;
-    // Sweep the impact slice through the width of the scoop and the height of the cab.
-    for(const [x,y] of [[-.85,.79],[0,.79],[.85,.79],[-.66,1.69],[.66,1.69],[-.46,2.4],[.46,2.4]]){
-      this.scratch.set(px+x*c+z*s,this.position.y+y,pz-x*s+z*c);
-      removed+=this.world.damage(this.scratch,.91);
+    const z=this.contact.z,speed=Math.abs(this.speed);
+    // The lip shears a low slot first; the bonnet and cab only cut higher material when they reach it.
+    const levels=z< -1.86?[.59]:z<-.72?[.65,1.13]:z<.52?[.66,1.28,2.19]:[.65,1.24];
+    const contactColumns:number[]=[];
+    for(const x of [-1,-.66,-.33,0,.33,.66,1]){
+      const wx=px+x*c+z*s,wz=pz-x*s+z*c;
+      if(this.world.solidAt(wx,this.position.y+this.contact.y,wz))contactColumns.push(x);
     }
-    if(removed){this.removed+=removed;this.jolt=Math.min(.79,this.jolt+.18+Math.abs(this.speed)*.043);}
+    if(!contactColumns.length)contactColumns.push(this.contact.x);
+    const side=clamp(contactColumns.reduce((sum,x)=>sum+x,0)/contactColumns.length,-1,1);
+    const direction=Math.sign(this.speed)||1;
+    this.impulse.set(-s*direction,0,-c*direction).multiplyScalar(Math.max(.85,speed));
+    let removed=0;
+    for(const x of [-.85,0,.85]){
+      if(!contactColumns.some(hit=>Math.abs(hit-x)<.65))continue;
+      for(const y of levels){
+        this.scratch.set(px+x*c+z*s,this.position.y+y,pz-x*s+z*c);
+        const radius=.74+clamp(speed/10,0,1)*.18;
+        removed+=this.world.damage(this.scratch,radius,1,{velocity:this.impulse,side:clamp((side*.48+x*.72)*direction,-1,1)});
+      }
+    }
+    if(removed){
+      const load=clamp(speed/10.8,0,1),contactLoad=clamp(removed/48,.18,1);
+      this.removed+=removed;
+      this.jolt=clamp(this.jolt+(.14+load*.72)*contactLoad,0,1);
+      this.yawKick=clamp(this.yawKick+side*direction*load*.84*contactLoad,-.85,.85);
+      this.impactLean=clamp(this.impactLean-side*load*.17*contactLoad,-.18,.18);
+      this.pushX-=c*side*load*.72;this.pushZ+=s*side*load*.72;
+      this.diesel.hit(speed,side);
+    }
     return removed;
   }
   private drive(dt:number,input:TruckInput) {
@@ -337,7 +376,8 @@ export class ConstructionTruck {
       const opposed=this.speed*forward<-.04;
       this.speed=moveToward(this.speed,forward*(forward>0?10.8:5.1),dt*(opposed?11:forward>0?6.8:4.8));
     }else this.speed=moveToward(this.speed,0,dt*(this.driving?2.55:9));
-    const yaw=this.facing-this.speed*this.turn*dt*.46/(1+Math.abs(this.speed)*.052);
+    const yaw=this.facing-this.speed*this.turn*dt*.46/(1+Math.abs(this.speed)*.052)+this.yawKick*dt;
+    this.yawKick*=Math.exp(-dt*5.8);this.impactLean*=Math.exp(-dt*6.5);
     const px=clamp(this.position.x-Math.sin(yaw)*this.speed*dt+this.pushX*dt,-46,46);
     const pz=clamp(this.position.z-Math.cos(yaw)*this.speed*dt+this.pushZ*dt,-46,46);
     this.pushX*=Math.exp(-dt*4);this.pushZ*=Math.exp(-dt*4);
@@ -358,7 +398,7 @@ export class ConstructionTruck {
   private pose() {
     this.chassis.position.copy(this.position);
     this.chassis.position.y+=this.jolt*Math.abs(Math.sin(this.clock*22))*.045;
-    this.chassis.rotation.set(this.rampPitch+this.jolt*Math.sin(this.clock*31)*.031,this.facing,this.rampRoll+this.jolt*Math.sin(this.clock*20)*.025,'YXZ');
+    this.chassis.rotation.set(this.rampPitch+this.jolt*Math.sin(this.clock*31)*.046,this.facing,this.rampRoll+this.impactLean+this.jolt*Math.sin(this.clock*20)*.032,'YXZ');
     this.front.rotation.y=-this.turn*.27;
     this.wheels.forEach(w=>w.rotation.x=this.wheelAngle);
   }
@@ -399,19 +439,28 @@ export class ConstructionTruck {
     const steps=Math.max(1,Math.ceil(dt/.025)),delta=dt/steps;
     for(let i=0;i<steps;i++){this.impactKeep=Math.max(0,this.impactKeep-delta);this.drive(delta,input);this.terrain(delta);}
     this.jolt=Math.max(0,this.jolt-dt*1.9);this.pose();
+    this.sweepTime=Math.max(0,this.sweepTime-dt);
+    if(dt>0 && this.driving && Math.abs(this.speed)>1.3 && this.sweepTime===0){
+      this.sweepTime=.14;
+      const z=this.speed>0?-2.59:1.81;
+      this.impulse.set(-Math.sin(this.facing)*this.speed,0,-Math.cos(this.facing)*this.speed);
+      this.world.pushDebris(this.localPoint(0,.53,z,this.scratch),1.35,{velocity:this.impulse});
+    }
     this.diesel.tick(this.speed,input.forward,this.driving);
     if(this.driving)this.cameraFollow(camera,dt);
   }
   saveState():TruckSnapshot {
     return {position:this.position.toArray(),facing:this.facing,speed:this.speed,driving:this.driving,turn:this.turn,wheels:this.wheelAngle,
       fall:this.fall,jolt:this.jolt,pushX:this.pushX,pushZ:this.pushZ,pressure:this.pressure,removed:this.removed,
-      clock:this.clock,impactKeep:this.impactKeep,rampPitch:this.rampPitch,rampRoll:this.rampRoll};
+      clock:this.clock,impactKeep:this.impactKeep,rampPitch:this.rampPitch,rampRoll:this.rampRoll,
+      yawKick:this.yawKick,impactLean:this.impactLean,sweepTime:this.sweepTime};
   }
   restoreState(s:TruckSnapshot) {
     this.position.fromArray(s.position);this.facing=s.facing;this.speed=s.speed;this.turn=s.turn;this.wheelAngle=s.wheels;
     this.fall=s.fall;this.jolt=s.jolt;this.pushX=s.pushX;this.pushZ=s.pushZ;this.pressure=s.pressure;this.removed=s.removed;
     this.driving=s.driving;this.cameraReady=false;this.impactKeep=s.impactKeep;this.clock=s.clock;
     this.rampPitch=s.rampPitch;this.rampRoll=s.rampRoll;
+    this.yawKick=s.yawKick??0;this.impactLean=s.impactLean??0;this.sweepTime=s.sweepTime??0;
     if(this.driving)this.diesel.start();
     this.pose();
   }

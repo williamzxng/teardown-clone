@@ -121,7 +121,7 @@ body[data-state=paused][data-driving=true] .loadout{display:none}
   .loadout{max-width:calc(100vw - 2 * var(--edge))}
   #slots{gap:3px}
   .slot,body[data-state=playing] .slot{
-    width:clamp(33px,calc((100vw - 2 * var(--edge) - 18px) / 7),52px);
+    width:clamp(40px,calc((100vw - 2 * var(--edge) - 12px) / 5),58px);
     height:42px;padding:8px 2px 3px
   }
   .slot-key{left:4px;top:2px;font-size:8px}

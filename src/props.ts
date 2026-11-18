@@ -1,0 +1,200 @@
+import * as THREE from 'three';
+import {makePropModels, type PropKind} from './prop-models';
+import type {ConstructionTruck} from './truck';
+import {VOXEL_SIZE, type Impact, type VoxelWorld} from './voxel';
+
+export interface Setting {x:number; z:number; base:number; items:PropKind[]; yaw?:number}
+type Triple = [number,number,number];
+interface Body {
+  kind:PropKind; slot:number; position:THREE.Vector3; rotation:THREE.Euler;
+  velocity:THREE.Vector3; spin:THREE.Vector3; broken:boolean; asleep:boolean;
+}
+interface SavedBody {position:Triple; rotation:Triple; velocity:Triple; spin:Triple; broken:boolean; asleep:boolean}
+interface Batch {mesh:THREE.InstancedMesh; proxy:THREE.Mesh}
+const triple=(v:THREE.Euler|THREE.Vector3):Triple=>[v.x,v.y,v.z];
+// A plate's raised lip is above the well where the next piece of tableware sits.
+const nestingDepth=(below:PropKind,above:PropKind)=>
+  below==='plate' && (above==='plate'||above==='mug'||above==='bowl') ? .031 : 0;
+
+/** Tableware and book bindings are smaller than the structural grid. */
+export class BreakableProps {
+  private models=makePropModels();
+  private material=new THREE.MeshLambertMaterial({vertexColors:true});
+  private batches=new Map<PropKind,Batch>();
+  private bodies:Body[]=[];
+  private transform=new THREE.Object3D();
+  private ray=new THREE.Raycaster();
+  private hits:THREE.Intersection[]=[];
+  private offset=new THREE.Vector3();
+  private extents=new THREE.Vector3();
+  private lower=new THREE.Vector3();
+  private supportTimer=0;
+
+  constructor(private world:VoxelWorld,private scene:THREE.Scene,layout:Setting[]) {
+    const counts=new Map<PropKind,number>();
+    for(const setting of layout){
+      let bottom=setting.base;
+      for(const [i,kind] of setting.items.entries()){
+        if(i)bottom-=nestingDepth(setting.items[i-1],kind);
+        const slot=counts.get(kind)??0, h=this.models[kind].half.y;
+        this.bodies.push({kind,slot,position:new THREE.Vector3(setting.x+i%2*.018,bottom+h,setting.z),
+          rotation:new THREE.Euler(0,(setting.yaw??0)+i%2*.09,0),velocity:new THREE.Vector3(),spin:new THREE.Vector3(),
+          broken:false,asleep:true});
+        counts.set(kind,slot+1);
+        bottom+=2*h;
+      }
+    }
+    for(const [kind,count] of counts){
+      const geometry=this.models[kind].geometry,mesh=new THREE.InstancedMesh(geometry,this.material,count);
+      mesh.name=kind;mesh.castShadow=mesh.receiveShadow=true;mesh.frustumCulled=false;
+      mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+      this.batches.set(kind,{mesh,proxy:new THREE.Mesh(geometry,this.material)});
+      scene.add(mesh);
+    }
+    for(const b of this.bodies)this.pose(b);
+    world.props=this;
+  }
+  private pose(b:Body){
+    const batch=this.batches.get(b.kind)!;
+    this.transform.position.copy(b.position);
+    this.transform.rotation.copy(b.rotation);
+    this.transform.scale.setScalar(b.broken?0:1);
+    this.transform.updateMatrix();
+    batch.mesh.setMatrixAt(b.slot,this.transform.matrix);batch.mesh.instanceMatrix.needsUpdate=true;
+  }
+  raycast(origin:THREE.Vector3,dir:THREE.Vector3,max:number){
+    this.ray.set(origin,dir);this.ray.far=max;
+    let result=null;
+    for(const b of this.bodies){
+      if(b.broken)continue;
+      const model=this.models[b.kind];
+      if(this.ray.ray.distanceSqToPoint(b.position)>model.half.lengthSq())continue;
+      const proxy=this.batches.get(b.kind)!.proxy;
+      proxy.position.copy(b.position);proxy.rotation.copy(b.rotation);proxy.updateMatrixWorld(true);
+      this.hits.length=0;this.ray.intersectObject(proxy,false,this.hits);
+      const hit=this.hits[0];
+      if(hit?.face){
+        this.ray.far=hit.distance;
+        result={point:hit.point,normal:hit.face.normal.clone().transformDirection(proxy.matrixWorld),material:model.material};
+      }
+    }
+    return result;
+  }
+  private fracture(b:Body,velocity:THREE.Vector3){
+    const model=this.models[b.kind],book=model.material==='paper';
+    b.broken=true;
+    this.world.emitPropFragments(b.position,model.material,book?model.accent:model.color,book?8:7,velocity);
+    this.world.emitPropFragments(b.position,model.material,book?model.color:model.accent,book?3:2,velocity);
+    this.pose(b);
+  }
+  damage(center:THREE.Vector3,radius:number,strength:number,impact?:Impact){
+    let removed=0;
+    for(const b of this.bodies){
+      if(b.broken)continue;
+      const half=this.models[b.kind].half;
+      if(b.position.distanceToSquared(center)>(radius+half.length())**2)continue;
+      // Measure from the oriented body so a hit on the lip of a plate counts.
+      this.transform.quaternion.setFromEuler(b.rotation).invert();
+      this.offset.copy(center).sub(b.position).applyQuaternion(this.transform.quaternion);
+      this.extents.copy(this.offset).clamp(this.lower.copy(half).negate(),half);
+      const distance=this.offset.distanceTo(this.extents);
+      if(distance>radius)continue;
+      const force=strength*(1-distance/radius);
+      const kick=this.offset.copy(b.position).sub(center);
+      if(kick.lengthSq()<.00001)kick.set(0,1,0);
+      kick.normalize().multiplyScalar(2+4*force);kick.y+=1.2;
+      if(impact)kick.addScaledVector(impact.velocity,.55);
+      if(force>.26){this.fracture(b,kick);removed++;}
+      else{b.asleep=false;b.velocity.add(kick);b.spin.set(kick.z,1.4,-kick.x);}
+    }
+    return removed;
+  }
+  hitByVehicle(truck:ConstructionTruck){
+    const kick=this.offset.set(-Math.sin(truck.facing)*truck.speed,2,-Math.cos(truck.facing)*truck.speed);
+    for(const b of this.bodies){
+      if(!b.broken && b.position.distanceToSquared(truck.position)<17 && truck.containsPoint(b.position.x,b.position.y,b.position.z)){
+        this.fracture(b,kick);
+      }
+    }
+  }
+  private restingHeight(b:Body,x:number,z:number,from:number,to:number){
+    // Check the crossed voxel layers, including narrow shelves and tables.
+    let floor=0;
+    for(let k=Math.floor(from/VOXEL_SIZE);k>=Math.max(0,Math.floor(to/VOXEL_SIZE));k--){
+      const top=(k+1)*VOXEL_SIZE;
+      if(top<=from+.002 && this.world.solidAt(x,top-.015,z)){floor=top;break;}
+    }
+    for(const other of this.bodies){
+      if(other===b||other.broken||!other.asleep)continue;
+      const h=this.models[other.kind].half,top=other.position.y+h.y-nestingDepth(other.kind,b.kind);
+      if(top<=floor||top>from+.002||top<to)continue;
+      if(Math.abs(x-other.position.x)<.76*h.x&&Math.abs(z-other.position.z)<.76*h.z)floor=top;
+    }
+    return floor;
+  }
+  private supported(b:Body){
+    const p=b.position,bottom=p.y-this.models[b.kind].half.y;
+    return bottom-this.restingHeight(b,p.x,p.z,bottom+.018,bottom-.022)<.023;
+  }
+  private move(b:Body,dt:number){
+    const p=b.position,v=b.velocity,half=this.models[b.kind].half,bottom=p.y-half.y;
+    v.y=Math.max(-20,v.y-12*dt);
+    const x=p.x+v.x*dt,z=p.z+v.z*dt;
+    if(this.world.solidAt(x,p.y,p.z))v.x*=-.35;else p.x=x;
+    if(this.world.solidAt(p.x,p.y,z))v.z*=-.35;else p.z=z;
+    const next=bottom+v.y*dt;
+    const floor=v.y<0?this.restingHeight(b,p.x,p.z,bottom+.02,next-.012):0;
+    if(v.y<0 && next<=floor+.001){
+      p.y=floor+half.y;
+      if(this.models[b.kind].material==='ceramic' && v.y< -3.45){this.fracture(b,v);return;}
+      const rebound=-v.y*(b.kind==='mug'?.22:.1);
+      v.y=rebound>.5?rebound:0;
+      const grip=Math.exp(-9*dt);v.x*=grip;v.z*=grip;b.spin.multiplyScalar(grip);
+      b.rotation.x*=grip;b.rotation.z*=grip;
+      if(v.lengthSq()<.055){
+        v.set(0,0,0);b.spin.set(0,0,0);b.rotation.x=b.rotation.z=0;b.asleep=true;
+      }
+    }else if(v.y>0&&this.world.solidAt(p.x,p.y+half.y+v.y*dt,p.z))v.y*=-.25;
+    else p.y+=v.y*dt;
+    b.rotation.x+=b.spin.x*dt;b.rotation.y+=b.spin.y*dt;b.rotation.z+=b.spin.z*dt;
+  }
+  update(dt:number){
+    this.supportTimer-=dt;
+    const check=this.supportTimer<=0;
+    if(check)this.supportTimer=.13;
+    for(const b of this.bodies){
+      if(b.broken)continue;
+      if(b.asleep && check && !this.supported(b)){b.asleep=false;b.spin.x=.85;b.spin.z=-.6;}
+      if(b.asleep)continue;
+      const steps=Math.max(1,Math.ceil(dt/.016));
+      for(let i=0;i<steps&&!b.asleep&&!b.broken;i++)this.move(b,dt/steps);
+      this.pose(b);
+    }
+  }
+  saveState():SavedBody[]{
+    return this.bodies.map(b=>({position:triple(b.position),rotation:triple(b.rotation),velocity:triple(b.velocity),
+      spin:triple(b.spin),broken:b.broken,asleep:b.asleep}));
+  }
+  restoreState(saved:SavedBody[]){
+    const isTriple=(v:unknown)=>Array.isArray(v)&&v.length===3&&v.every(Number.isFinite);
+    if(!Array.isArray(saved)||saved.length!==this.bodies.length||!saved.every(s=>s
+      &&[s.position,s.rotation,s.velocity,s.spin].every(isTriple)
+      &&typeof s.broken==='boolean'&&typeof s.asleep==='boolean'))throw Error('Invalid prop checkpoint');
+    this.bodies.forEach((b,i)=>{
+      const s=saved[i];
+      b.position.fromArray(s.position);b.rotation.set(...s.rotation);b.velocity.fromArray(s.velocity);b.spin.fromArray(s.spin);
+      b.broken=s.broken;b.asleep=s.asleep;this.pose(b);
+    });
+  }
+  fitLegacyTown(){
+    for(const b of this.bodies){
+      if(!this.supported(b)||this.world.solidAt(b.position.x,b.position.y,b.position.z)){b.broken=true;this.pose(b);}
+    }
+  }
+  dispose(){
+    if(this.world.props===this)this.world.props=undefined;
+    for(const {mesh} of this.batches.values()){this.scene.remove(mesh);mesh.dispose();}
+    for(const model of Object.values(this.models))model.geometry.dispose();
+    this.material.dispose();
+  }
+}

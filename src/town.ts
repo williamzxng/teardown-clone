@@ -2,6 +2,8 @@ import * as THREE from 'three';
 import { buildWorksYard } from './yard';
 import { VoxelWorld, type MaterialKind } from './voxel';
 import { WaterTank } from './water';
+import { BreakableProps, type Setting } from './props';
+import type { PropKind } from './prop-models';
 
 type Hue = number;
 type Opening = [from: number, to: number, bottom: number, top: number];
@@ -24,6 +26,8 @@ export function buildTown(world: VoxelWorld, scene: THREE.Scene) {
   scene.add(decoration);
   const decals: { mesh: THREE.Object3D; anchor: THREE.Vector3 }[] = [];
   const textures: THREE.Texture[] = [];
+  const settings:Setting[]=[];
+  const place=(x:number,base:number,z:number,yaw:number,...items:PropKind[])=>settings.push({x,base,z,yaw,items});
   const group = (name: string): Box => (a,b,c,d,e,f,color,material = 'wood') =>
     world.box(a,b,c,d,e,f,color,material,name);
 
@@ -168,11 +172,11 @@ export function buildTown(world: VoxelWorld, scene: THREE.Scene) {
     for(const px of [x,x+w-.25]) for(const pz of [z,z+d-.25]) b(px,.25,pz,px+.25,height,pz+.25,palette.iron,'metal');
     b(x,height,z,x+w,height+.25,z+d,topColor,'wood');
   }
-  function shelves(b:Box,x:number,z:number) {
+  function shelves(b:Box,x:number,z:number,stocked=true) {
     b(x,.25,z,x+.25,2.5,z+.75,palette.iron,'metal'); b(x+2.25,.25,z,x+2.5,2.5,z+.75,palette.iron,'metal');
     for(let i=0;i<3;i++) {
       b(x,.5+i*.75,z,x+2.5,.75+i*.75,z+.75,0x847653,'wood');
-      for(let j=0;j<3;j++) if(i!==1 || j!==1) b(x+.25+j*.5,.75+i*.75,z+.25,x+.5+j*.5,1.25+i*.75,z+.75,[0xb4a787,0x9a694b,0x6f8277][(i+j)%3],'wood');
+      if(stocked)for(let j=0;j<3;j++) if(i!==1 || j!==1) b(x+.25+j*.5,.75+i*.75,z+.25,x+.5+j*.5,1.25+i*.75,z+.75,[0xb4a787,0x9a694b,0x6f8277][(i+j)%3],'wood');
     }
   }
 
@@ -254,9 +258,10 @@ export function buildTown(world: VoxelWorld, scene: THREE.Scene) {
   }
   office(-6.75,7.75,-12.75,-4.75,8,-11.5,0x929a88,'metal');
   const records=onFloor(office,4.75);
-  shelves(records,-10.75,-12.5);
+  shelves(records,-10.75,-12.5,false);
   table(records,-10.5,-8.75,2,1,1,0x9c7953);
-  records(-10.25,1.25,-8.5,-9.5,1.5,-8,0xded2b1,'plaster');
+  place(-9.94,5.75,-8.27,.24,'blue-book','green-book','red-book');
+  place(-9.03,5.75,-8.18,-.55,'mug');
   records(-7.75,.25,-11.75,-7.0,1.75,-10.75,0x668077,'metal');
   ac(office,-12.25,8,-11.5);roofVent(office,-9.5,8,-9.25);
   office(-15.25,8,-9.25,-14.25,9.0,-8.25,brick[0],'brick');
@@ -266,8 +271,18 @@ export function buildTown(world: VoxelWorld, scene: THREE.Scene) {
   furnishings(-9.5,1,-6.75,-5.75,1.25,-5,0xd4aa70,'wood');
   furnishings(-5.75,.25,-10.5,-5,2.25,-9,0x677568,'metal');
   for (let i=0;i<3;i++) furnishings(-5.75,.5+i*.5,-9.0,-5.25,.75+i*.5,-8.75,palette.cream,'metal');
-  shelves(furnishings,-10.75,-12.5); table(furnishings,-12.25,-9.25,2,1,1,0xa88455);
+  shelves(furnishings,-10.75,-12.5,false); table(furnishings,-12.25,-9.25,2,1,1,0xa88455);
   furnishings(-12,1.25,-9,-11.25,1.75,-8.5,0x455653,'metal');
+  for(const level of [0,4.5]){
+    place(-10.16,.75+level,-12.13,.03,'red-book','blue-book','green-book');
+    place(-9.27,.75+level,-12.08,-.17,'green-book','blue-book');
+    place(-9.88,1.5+level,-12.1,.12,'blue-book','red-book','red-book','green-book');
+    place(-8.99,1.5+level,-12.14,-.03,'green-book');
+    place(-9.35,2.25+level,-12.1,.04,'red-book','blue-book','green-book');
+  }
+  place(-8.83,1.25,-5.70,-.22,'red-book','blue-book');
+  place(-6.32,1.25,-5.64,.65,'mug');
+  place(-10.77,1.25,-8.74,.26,'green-book');
 
   // Tideway Diner. Sunny enamel facade and candy-striped canvas over a real bank of windows.
   const diner=group('tideway-diner');
@@ -313,9 +328,13 @@ export function buildTown(world: VoxelWorld, scene: THREE.Scene) {
   lounge(14,.25,-11.5,15.25,.75,-9.25,0xa9513b,'wood');
   lounge(15,.75,-11.5,15.25,1.25,-9.25,0xbf644e,'wood');
   table(lounge,12.75,-11,1,1,.75,palette.cream);
+  place(13.07,5,-10.47,-.4,'plate','bowl');
+  place(13.51,5,-10.55,.73,'mug');
   lounge(10.75,.25,-12.25,13.25,1,-11.75,palette.darkTeal,'wood');
   lounge(10.5,1,-12.5,13.5,1.25,-11.5,palette.cream,'wood');
   lounge(12.25,1.25,-12.25,12.75,1.75,-11.75,0x92755b,'metal');
+  place(11.17,5.25,-11.94,.16,'plate','plate','plate','plate');
+  place(11.76,5.25,-11.89,2.1,'mug');
   ac(diner,13,7.75,-11.75);roofVent(diner,7.5,7.75,-10.5);
   const food=group('diner-furniture');
   for(let i=0;i<3;i++) {
@@ -323,7 +342,19 @@ export function buildTown(world: VoxelWorld, scene: THREE.Scene) {
     food(13.75,.25,z,15.25,.75,z+.75,0xa84f3f,'wood');
     food(14.75,.75,z,15.25,1.25,z+.75,0xc0634c,'wood');
     table(food,12.75,z,1,.75,.75,palette.cream);
+    place(13.09,1,z+.39,.37*i,'plate');
+    place(13.49,1,z+.47,-1+i*.76,i===1?'bowl':'mug');
   }
+  // The outdoor service table makes the breakable place settings visible from the street.
+  table(food,12.5,-2.25,2.25,1,1,palette.cream);
+  for(const x of [12.75,14]){
+    food(x,.0,-.95,x+.25,.5,-.70,palette.iron,'metal');
+    food(x-.125,.5,-1.075,x+.375,.75,-.575,0xb95f45,'wood');
+  }
+  place(12.87,1.25,-1.78,-.18,'plate','plate','plate','plate');
+  place(13.46,1.25,-1.84,.6,'bowl');
+  place(13.91,1.25,-1.61,-.7,'mug');
+  place(14.39,1.25,-1.82,.20,'plate');
   food(7.5,.25,-11.5,10.5,1,-10.75,palette.darkTeal,'wood');
   food(7.25,1,-11.75,10.75,1.25,-10.5,palette.cream,'stone');
   for(let j=0;j<3;j++) {
@@ -445,9 +476,13 @@ export function buildTown(world: VoxelWorld, scene: THREE.Scene) {
   bait(-13.5,3,-17.25,-6.5,4,-16.75,palette.darkTeal,'wood');
   lettering('HOOK & LINE',-10,3.55,-16.742,5.9,.53,'#efdbab',[-10,3.6,-16.88],0,'bold 96px Georgia');
   shelves(bait,-13.75,-24.25); table(bait,-9.25,-21.25,2.75,1,1,palette.honey);
+  place(-8.64,1.25,-20.77,.24,'green-book','blue-book');
+  place(-7.56,1.25,-20.74,-.2,'blue-book');
+  place(-6.89,1.25,-20.65,.84,'mug');
   const loft=onFloor(bait,3);
   table(loft,-13.75,-19.25,2.25,1,1,palette.honey);
   loft(-13.5,1.25,-19,-13,1.5,-18.5,0x66867a,'wood');
+  place(-12.48,4,-18.71,-.25,'green-book');
   loft(-7.25,.25,-20.25,-6,.75,-18.25,0x7b6950,'wood');
   loft(-7.25,.75,-20.25,-6,1,-18.25,0x91a192,'wood');
   loft(-7.25,1,-18.75,-6,1.25,-18.25,palette.cream,'plaster');
@@ -484,10 +519,13 @@ export function buildTown(world: VoxelWorld, scene: THREE.Scene) {
   garage(7.25,2.75,-17,12.5,3.5,-16.75,0x81928b,'metal');
   garage(6.5,.25,-26,9.75,1,-25.25,palette.red,'metal');
   shelves(garage,12,-26.25); table(garage,9.75,-22,2,1.5,1,0x876a4e);
+  place(10.20,1.25,-21.18,.32,'red-book','blue-book');
+  place(11.26,1.25,-21.51,.84,'mug');
   const parts=onFloor(garage,2.75);
   shelves(parts,7,-26.25);
   parts(10.25,.25,-26.25,12.25,1,-25.75,palette.red,'metal');
   parts(10.25,1,-26.25,12.25,1.25,-25.75,palette.iron,'metal');
+  place(11.24,3.75,-26,.09,'red-book');
 
   // The water tank makes the northern end of Main Street recognizable from every block.
   const tower=group('water-tower');
@@ -655,9 +693,11 @@ export function buildTown(world: VoxelWorld, scene: THREE.Scene) {
   bellObj.position.copy(bell); decoration.add(bellObj);
   let accumulated=1;
   let bellSpeed=0;
+  const props=new BreakableProps(world,scene,settings);
   return {
     bell,
     water,
+    props,
     getBellState:()=>({y:bell.y,speed:bellSpeed}),
     setBellState(state:{y:number;speed:number}) {
       bell.y=state.y;bellSpeed=state.speed;bellObj.position.copy(bell);
@@ -665,6 +705,7 @@ export function buildTown(world: VoxelWorld, scene: THREE.Scene) {
     },
     update(dt:number) {
       water.update(dt);
+      props.update(dt);
       accumulated+=dt;
       if(dt===0 || accumulated>.12) {
         for(const {mesh,anchor} of decals) mesh.visible=world.solidAt(anchor.x,anchor.y,anchor.z);
@@ -681,6 +722,7 @@ export function buildTown(world: VoxelWorld, scene: THREE.Scene) {
     },
     dispose() {
       water.dispose();
+      props.dispose();
       scene.remove(decoration);
       const materials=new Set<THREE.Material>();
       decoration.traverse(child=>{
