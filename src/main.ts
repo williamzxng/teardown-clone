@@ -6,6 +6,7 @@ import {Toolbelt,ToolSlot} from './tools'
 import {Player} from './player'
 import {ConstructionTruck} from './truck'
 import {TownShadows} from './lighting'
+import {unlockGameAudio} from './game-audio'
 import {CheckpointStore} from './checkpoint'
 import {icon, mountInventory, markEquipped, toolNames} from './interface'
 
@@ -14,7 +15,7 @@ const canvas=el<HTMLCanvasElement>('world')
 type Mode='title'|'playing'|'paused'
 type Town=ReturnType<typeof buildTown>
 type GameCheckpoint={
-  version:1|2|3
+  version:1|2|3|4
   world:ReturnType<VoxelWorld['captureCheckpoint']>
   water:ReturnType<Town['water']['captureCheckpoint']>
   bell:ReturnType<Town['getBellState']>
@@ -119,8 +120,10 @@ function launch(){
     truck.setPaused(mode!=='playing')
     player=new Player(camera,world,(x,y,z)=>truck.containsPoint(x,y,z))
     belt=new Toolbelt(scene,camera,world)
+    world.onRubbleImpact=(kind,point,energy)=>belt.rubbleImpact(kind,point,energy)
     belt.onExplosion=(point,radius)=>truck.reactToBlast(point,radius)
-    belt.setMuted(muted)
+    belt.setMuted(muted||mode!=='playing')
+    town.water.setAudioState(muted,mode!=='playing')
     approved=false
     hasOpened=false
     select(0)
@@ -164,6 +167,8 @@ function launch(){
     document.body.dataset.state=next
     syncSeat()
     truck.setPaused(next!=='playing')
+    belt.setMuted(muted||next!=='playing')
+    town.water.setAudioState(muted,next!=='playing')
     refreshCheckpointButtons()
     el('reset').hidden=next!=='paused'
     el('hint').style.display='none'
@@ -194,18 +199,20 @@ function launch(){
     el<HTMLButtonElement>('quick-load').disabled=!hasSave||checkpointBusy
   }
   function capture():GameCheckpoint{
-    return {version:3,world:world.captureCheckpoint(),water:town.water.captureCheckpoint(),bell:town.getBellState(),props:town.props.saveState(),
+    return {version:4,world:world.captureCheckpoint(),water:town.water.captureCheckpoint(),bell:town.getBellState(),props:town.props.saveState(),
       truck:truck.saveState(),player:player.saveState(),equipment:belt.saveState(),approved,selected}
   }
   function applyCheckpoint(data:GameCheckpoint){
-    const previousSlots=[ToolSlot.Sledgehammer,ToolSlot.Shotgun,ToolSlot.RPG,ToolSlot.TNT,ToolSlot.Pistol,ToolSlot.Pistol,ToolSlot.Sledgehammer]
-    const slot=data.version===1?previousSlots[data.selected]:data.selected
-    if(![1,2,3].includes(data.version)||!Number.isInteger(slot)||!toolNames[slot])throw Error('Unknown checkpoint')
+    const seven=[ToolSlot.Sledgehammer,ToolSlot.Shotgun,ToolSlot.RPG,ToolSlot.TNT,ToolSlot.Sledgehammer,ToolSlot.Sledgehammer,ToolSlot.Sledgehammer]
+    const five=[ToolSlot.Sledgehammer,ToolSlot.Sledgehammer,ToolSlot.Shotgun,ToolSlot.RPG,ToolSlot.TNT]
+    const slot=data.version===1?seven[data.selected]:data.version<4?five[data.selected]:data.selected
+    if(![1,2,3,4].includes(data.version)||!Number.isInteger(slot)||!toolNames[slot])throw Error('Unknown checkpoint')
     setUpTown(data.version<3)
     world.restoreCheckpoint(data.world)
-    if(data.version<3){town.restoreDistrict();world.flush()}
+    if(data.version<3)town.restoreDistrict()
+    if(data.version<4){town.restoreNorthFerry();world.flush()}
     town.water.restoreCheckpoint(data.water)
-    if(data.version>=2&&data.props)town.props.restoreState(data.props,data.version===2)
+    if(data.version>=2&&data.props)town.props.restoreState(data.props,data.version===2?64:data.version===3?93:undefined)
     else town.props.fitLegacyTown()
     town.setBellState(data.bell)
     town.update(0)
@@ -269,12 +276,13 @@ function launch(){
     camera.fov=truck.driving?65:73
     camera.updateProjectionMatrix()
     state('playing')
+    if(!muted)unlockGameAudio()
     if(truck.driving)truck.update(0,noDriveInput,camera)
     else player.look(0,0)
     if(!isTouch && canvas.requestPointerLock){
       try{const pending=canvas.requestPointerLock();if(pending)pending.catch(()=>{})}catch{}
     }
-    if(!hasOpened)showNotice(isTouch?'Drag to look · Left stick to move':'WASD to move   ·   Click to use tool   ·   1–5 to switch',4)
+    if(!hasOpened)showNotice(isTouch?'Drag to look · Left stick to move':'WASD to move   ·   Click to use tool   ·   1–4 to switch',4)
     hasOpened=true
   }
   function pauseGame(){
@@ -343,7 +351,9 @@ function launch(){
   el('pause').addEventListener('click',pauseGame)
   el('audio').addEventListener('click',()=>{
     muted=!muted
-    belt.setMuted(muted)
+    belt.setMuted(muted||mode!=='playing')
+    town.water.setAudioState(muted,mode!=='playing')
+    if(!muted)unlockGameAudio()
     truck.setMuted(muted)
     soundIcon()
     try{localStorage.setItem('waiver-bay-muted',muted?'1':'0')}catch{}
@@ -360,7 +370,7 @@ function launch(){
   const controls=isTouch?[
     ['Move','Left stick'],['Look','Drag the scene'],['Select tool','Tap equipment'],['Use tool / Throw TNT','Fire / Throw'],['Detonate TNT','Detonate'],['Jump','Jump'],['Ring service bell','Ring'],['Enter / Exit loader','Drive / Exit'],['Drive and steer','Left stick'],['Quick save / load','Pause menu']
   ]:[
-    ['Move / Sprint','W A S D / Shift'],['Look','Mouse'],['Jump / Vehicle brake','Space'],['Select tool','1 – 5 / Wheel'],['Use tool / Throw TNT','Left click'],['Detonate TNT','Right click / F'],['Ring bell / Enter or exit loader','E'],['Drive / Steer','W S / A D'],['Quick save / Quick load','F5 / F9'],['Pause','Esc']
+    ['Move / Sprint','W A S D / Shift'],['Look','Mouse'],['Jump / Vehicle brake','Space'],['Select tool','1 – 4 / Wheel'],['Use tool / Throw TNT','Left click'],['Detonate TNT','Right click / F'],['Ring bell / Enter or exit loader','E'],['Drive / Steer','W S / A D'],['Quick save / Quick load','F5 / F9'],['Pause','Esc']
   ]
   el('keys').innerHTML=controls.map(([key,value])=>'<div><dt>'+key+'</dt><dd>'+value+'</dd></div>').join('')
   el('controls').addEventListener('click',()=>guide.showModal())
@@ -474,13 +484,16 @@ function launch(){
         if(el('gear').textContent!==gear)el('gear').textContent=gear
       }else{
         truck.update(dt,noDriveInput,camera)
+        const x=player.feet.x,z=player.feet.z,fallSpeed=player.vertical,supported=player.grounded
         player.update(dt,side,forward,jumpQueued,held.has('ShiftLeft')||held.has('ShiftRight'))
+        if(player.grounded)belt.footfalls(player.feet,Math.hypot(player.feet.x-x,player.feet.z-z),!supported?-fallSpeed:0)
       }
       jumpQueued=false
       if(fireHeld)belt.use()
       belt.update(dt,!truck.driving&&player.moving)
       world.update(dt)
       if(Math.abs(truck.speed)>.65)town.props.hitByVehicle(truck)
+      town.water.setListener(camera)
       town.update(dt)
       if(previousCharges!==belt.charges){
         markEquipped(selected,belt.charges)

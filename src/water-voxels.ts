@@ -90,7 +90,7 @@ export class VoxelJet extends WaterFaces {
   finish(time:number){
     for(const [k,i] of this.lookup){
       const x=this.grid[i*3],y=this.grid[i*3+1],z=this.grid[i*3+2];
-      const mottling=.92+.04*Math.sin(x*.81+y*1.32+z*.64-time*3.6);
+      const mottling=.92+.045*Math.sin(x*.81+y*1.32+z*.64+time*1.95);
       for(let face=0;face<6;face++)if(!this.lookup.has(k+offsets[face])){
         this.face(x*STEP,y*STEP,z*STEP,STEP,STEP,STEP,face,this.tint,mottling*(face===2?1.14:1));
       }

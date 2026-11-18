@@ -2,10 +2,12 @@ import * as THREE from 'three';
 import { buildWorksYard } from './yard';
 import { VoxelWorld, type MaterialKind } from './voxel';
 import { WaterTank } from './water';
+import { PaintedSign } from './painted-sign';
 import { BreakableProps, type Setting } from './props';
 import type { PropKind } from './prop-models';
 import { furnishTown } from './interiors';
 import { buildSignalStation, labelAndSetStation } from './signal-station';
+import { buildNorthFerry, ferryHorizon, labelAndSetNorthFerry, paintNorthFerry } from './north-ferry';
 
 type Hue = number;
 type Opening = [from: number, to: number, bottom: number, top: number];
@@ -26,7 +28,7 @@ export function buildTown(world: VoxelWorld, scene: THREE.Scene, legacyRestore=f
   const decoration = new THREE.Group();
   decoration.name = 'Waiver Bay details';
   scene.add(decoration);
-  const decals: { mesh: THREE.Object3D; anchor: THREE.Vector3 }[] = [];
+  const decals:PaintedSign[]=[];
   const textures: THREE.Texture[] = [];
   const settings:Setting[]=[];
   const place=(x:number,base:number,z:number,yaw:number,...items:PropKind[])=>settings.push({x,base,z,yaw,items});
@@ -34,7 +36,7 @@ export function buildTown(world: VoxelWorld, scene: THREE.Scene, legacyRestore=f
     world.box(a,b,c,d,e,f,color,material,name);
 
   function lettering(text: string, x: number, y: number, z: number, width: number, height: number,
-    ink: string, anchor: [number,number,number], yaw = 0, face = 'bold 96px Arial', angle = 0) {
+    ink: string, anchor: [number,number,number], yaw = 0, face = 'bold 96px Arial', group?:string) {
     const sheet = document.createElement('canvas');
     sheet.width = Math.max(160, Math.round(width * 160));
     sheet.height = Math.max(80, Math.round(height * 160));
@@ -53,13 +55,10 @@ export function buildTown(world: VoxelWorld, scene: THREE.Scene, legacyRestore=f
     tex.colorSpace = THREE.SRGBColorSpace;
     tex.anisotropy = 4;
     textures.push(tex);
-    const mesh = new THREE.Mesh(new THREE.PlaneGeometry(width,height), new THREE.MeshBasicMaterial({map:tex,transparent:true,depthWrite:false,polygonOffset:true,polygonOffsetFactor:-2}));
-    mesh.position.set(x,y,z);
-    mesh.rotation.order = 'YXZ';
-    mesh.rotation.y = yaw;
-    mesh.rotation.z = angle;
-    decoration.add(mesh);
-    decals.push({mesh,anchor:new THREE.Vector3(...anchor)});
+    const material=new THREE.MeshBasicMaterial({map:tex,transparent:true,depthWrite:false,polygonOffset:true,polygonOffsetFactor:-2});
+    const sign=new PaintedSign(world,text,x,y,z,width,height,yaw,anchor,material,group);
+    decoration.add(sign.mesh);decals.push(sign);
+    return sign;
   }
 
   // The road surface, its worn paint, and distant scenery form the static ground.
@@ -110,6 +109,7 @@ export function buildTown(world: VoxelWorld, scene: THREE.Scene, legacyRestore=f
   for(let j=0;j<4;j++)ground(-16.70,9.05+j*.75,-13.55,9.08+j*.75,0x938c7b,.022);
   pavement(4,7.5,23,9.0,'southeast-paving');
   buildWorksYard(world,ground);
+  paintNorthFerry(ground);
   lettering('WORKS YARD',9.75,3.51,18.506,4.08,.44,'#efe2bb',[9.75,3.51,18.38]);
   const streetGeometry = new THREE.BufferGeometry();
   streetGeometry.setAttribute('position',new THREE.Float32BufferAttribute(groundVertices,3));
@@ -549,9 +549,9 @@ export function buildTown(world: VoxelWorld, scene: THREE.Scene, legacyRestore=f
   const water=new WaterTank(world,scene,tx,tz);
   world.waterFlow=water.sampleFlow.bind(water);
   world.hasWaterFlow=()=>water.hasFlow;
-  lettering('WB',tx,8.36,tz+2.755,1.38,.86,'#ebd4a4',[tx,8.36,tz+2.63],0,'bold 96px Georgia');
-  // In old checkpoints the tank has its original narrower shell.
-  const tankName=decals[decals.length-1];
+  const tankPaint=[2.25,2.75].map(r=>lettering('WB',tx,8.36,tz+r+.005,1.38,.86,'#ebd4a4',
+    [tx,8.36,tz+r-.12],0,'bold 96px Georgia','water-tower'));
+  tankPaint[0].mesh.visible=false;
 
   function streetTree(x:number,z:number,h:number,variant:number) {
     const plant=group(`tree-${x}-${z}`);
@@ -668,11 +668,11 @@ export function buildTown(world: VoxelWorld, scene: THREE.Scene, legacyRestore=f
   for(let i=0;i<92;i++) {
     const x=-102+i*2.25;
     const height=4+4.5*Math.sin(i*.13+.6)+2.3*Math.sin(i*.33)+noise(i,.2)*2.8;
-    silhouette(x,-1,-76,2.3,Math.max(3,height+5),6,0x839c8a);
+    silhouette(x,-1,-115,2.3,Math.max(3,height+5),6,0x839c8a);
     const near=2.9+2.1*Math.sin(i*.17)+noise(i,4)*2;
-    silhouette(x,-1,-56,2.29,near,5.2,0x738e76);
+    silhouette(x,-1,-100,2.29,near,5.2,0x738e76);
     if(i%3===0) {
-      const h=1.9+noise(i,8)*2.65,z=-46-noise(i,6)*4;
+      const h=1.9+noise(i,8)*2.65,z=-98-noise(i,6)*4;
       silhouette(x,0,z,.55,h,1,0x6e826b);
       silhouette(x-1.25,h*.3,z-.5,3,h*.35,2.1,0x789078);
       silhouette(x-.65,h*.65,z,1.8,h*.25,1.5,0x789078);
@@ -682,9 +682,10 @@ export function buildTown(world: VoxelWorld, scene: THREE.Scene, legacyRestore=f
   for(let i=0;i<5;i++) {
     const x=-42+i*7.5, h=2.75+noise(i,33)*2.5;
     if(x>-15) continue;
-    silhouette(x,-.1,-66,6.5,h,7,[0xa39d84,0x9b8f75,0x9aa393][i%3]);
-    silhouette(x-.3,h-.15,-66.3,7.1,.5,7.6,0x777e71);
+    silhouette(x,-.1,-99,6.5,h,7,[0xa39d84,0x9b8f75,0x9aa393][i%3]);
+    silhouette(x-.3,h-.15,-99.3,7.1,.5,7.6,0x777e71);
   }
+  ferryHorizon(silhouette);
   const backdrop = new THREE.InstancedMesh(new THREE.BoxGeometry(),new THREE.MeshLambertMaterial(),skyline.length);
   const transform=new THREE.Object3D();
   skyline.forEach((s,i)=>{
@@ -728,12 +729,15 @@ export function buildTown(world: VoxelWorld, scene: THREE.Scene, legacyRestore=f
   place(-5.85,.25,-26.82,-.27,'newspaper');
   place(-5.12,.25,-27.41,.39,'loose-page');
   place(-6.39,.25,-25.61,.23,'green-book');
+  buildNorthFerry(world);
+  labelAndSetNorthFerry(lettering,place);
   const props=new BreakableProps(world,scene,settings);
   return {
     bell,
     water,
     props,
     restoreDistrict,
+    restoreNorthFerry:()=>buildNorthFerry(world,true),
     getBellState:()=>({y:bell.y,speed:bellSpeed}),
     setBellState(state:{y:number;speed:number}) {
       bell.y=state.y;bellSpeed=state.speed;bellObj.position.copy(bell);
@@ -742,14 +746,10 @@ export function buildTown(world: VoxelWorld, scene: THREE.Scene, legacyRestore=f
     update(dt:number) {
       water.update(dt);
       props.update(dt);
+      for(const sign of decals)sign.update();
+      tankPaint[water.shellRadius<2.5?1:0].mesh.visible=false;
       accumulated+=dt;
       if(dt===0 || accumulated>.12) {
-        if(dt===0){
-          const oldTank=!world.solidAt(tx,9.37,tz+2.6)&&world.solidAt(tx,9.37,tz+2.1);
-          tankName.mesh.position.z=tz+(oldTank?2.255:2.755);
-          tankName.anchor.z=tz+(oldTank?2.13:2.63);
-        }
-        for(const {mesh,anchor} of decals) mesh.visible=world.solidAt(anchor.x,anchor.y,anchor.z);
         for(const {mesh,a,b} of wires) mesh.visible=world.solidAt(a.x,a.y,a.z)&&world.solidAt(b.x,b.y,b.z);
         accumulated=0;
       }

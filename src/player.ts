@@ -27,8 +27,8 @@ export class Player {
     this.applyView()
   }
   reset(){
-    this.feet.set(-4.25,.02,14.2)
-    this.yaw=Math.atan2(this.feet.x+7.5,this.feet.z+3.12)
+    this.feet.set(0,.02,4.5)
+    this.yaw=.23
     this.pitch=-.005
     this.vertical=0
     this.grounded=false
@@ -60,7 +60,7 @@ export class Player {
   }
   private horizontal(dx:number,dz:number){
     const x=Math.max(-49,Math.min(49,this.feet.x+dx))
-    const z=Math.max(-49,Math.min(49,this.feet.z+dz))
+    const z=Math.max(-62,Math.min(49,this.feet.z+dz))
     if(!this.overlaps(x,this.feet.y,z)) this.feet.set(x,this.feet.y,z)
     else if(this.grounded && !this.overlaps(x,this.feet.y+.26,z)) this.feet.set(x,this.feet.y+.26,z)
   }

@@ -2,8 +2,10 @@ import * as THREE from 'three';
 import { VoxelWorld } from './voxel';
 import { tankProfile, reservoirGeometry, TANK_RADIUS, ORIGINAL_RADIUS, TANK_FLOOR as FLOOR, type TankProfile, type Opening } from './reservoir';
 import { VoxelJet, VoxelPool, type WaterNode } from './water-voxels';
+import { WaterAudio } from './water-audio';
 
 const CELL=.25, FULL=9.34, G=9.8;
+const ORIFICE_AREA=CELL*CELL*.57;
 const POOL_STEP=.65, POOL_AREA=POOL_STEP*POOL_STEP, GRID=65;
 const MAX_DROPS=440, MAX_SPRAY=180;
 type Outlet={holes:Opening[];x:number;y:number;z:number;vx:number;vy:number;vz:number;rate:number;radius:number;age:number;packetTime:number;pending:number};
@@ -25,6 +27,7 @@ const cardinal = [[1,0],[-1,0],[0,1],[0,-1]];
 
 
 export class WaterTank {
+  private readonly sound=new WaterAudio();
   private readonly root=new THREE.Group();
   private profile:TankProfile;
   private get probes(){return this.profile.probes;}
@@ -147,11 +150,13 @@ export class WaterTank {
 
   private calculateFlow(out:Outlet,level:number) {
     let rate=0,x=0,y=0,z=0,nx=0,ny=0,nz=0;
+    // A torn seam fills from its lip before it carries the full pressure of the tank.
+    const prime=1-Math.exp(-(out.age+.04)/.32);
     for(const hole of out.holes) {
       const base=hole.floor?FLOOR:hole.y-.125, head=level-base;
       if(head<=.006)continue;
       const wet=hole.floor?1:Math.min(1,head/CELL);
-      const flow=.073*wet*Math.sqrt(2*G*Math.max(.002,head-.125*wet));
+      const flow=ORIFICE_AREA*wet*Math.sqrt(2*G*Math.max(.002,head-.125*wet))*(.30+.70*prime);
       rate+=flow;x+=hole.x*flow;y+=(hole.floor?FLOOR-.14:base+.125*wet)*flow;z+=hole.z*flow;
       nx+=hole.nx*flow;ny+=hole.ny*flow;nz+=hole.nz*flow;
     }
@@ -170,9 +175,9 @@ export class WaterTank {
     if(Math.hypot(nx,nz)<.05 && !origin.floor){nx=origin.nx;nz=origin.nz;}
     out.x=origin.x+origin.nx*.19;out.z=origin.z+origin.nz*.19;
     out.y=origin.floor?FLOOR-.28:Math.min(level-.01,Math.max(origin.y-.115,Math.min(origin.y+.09,y)));
-    const speed=Math.max(.42,Math.sqrt(2*G*Math.max(.02,level-out.y))*.69);
+    const speed=Math.max(.30,Math.sqrt(2*G*Math.max(.02,level-out.y))*.51)*(.74+.26*prime);
     out.vx=nx*speed;out.vy=ny*speed-.18;out.vz=nz*speed;
-    out.radius=Math.min(1.12,Math.max(.075,Math.sqrt(rate/(Math.PI*speed))*1.28));
+    out.radius=Math.min(1.12,Math.max(.075,Math.sqrt(rate/(Math.PI*speed))*1.40));
     const lateral=Math.hypot(nx,nz),tx=lateral>.05?nz/lateral:1,tz=lateral>.05?-nx/lateral:0;
     let left=Infinity,right=-Infinity;
     for(const h of out.holes) if(h.floor||h.y-.125<level) {
@@ -272,6 +277,7 @@ export class WaterTank {
       while(this.world.solidAt(this.gridX(index),height+.07,this.gridZ(index)))height+=CELL;
     }
     this.bed[index]=height;this.pool[index]+=d.volume;this.wet.add(index);
+    this.sound.impact(x,y,z,d.volume,Math.hypot(d.vx,d.vy,d.vz));
     if(d.stream!==undefined){
       this.trailEnds.delete(d.stream);
       if(this.trailEnds.size>=64)this.trailEnds.delete(this.trailEnds.keys().next().value!);
@@ -290,7 +296,10 @@ export class WaterTank {
 
   private moveDrops(dt:number) {
     for(let i=this.drops.length-1;i>=0;i--) {
-      const d=this.drops[i];d.vy-=G*dt;d.life-=dt;
+      const d=this.drops[i];
+      // Aerated falling sheets accelerate under gravity and gradually approach terminal speed.
+      const drag=d.vy<0?Math.min(G,d.vy*d.vy*.082):0;
+      d.vy-=(G-drag)*dt;d.life-=dt;
       const n=Math.max(1,Math.ceil(Math.max(Math.abs(d.vx),Math.abs(d.vy),Math.abs(d.vz))*dt/.13)),step=dt/n;
       for(let j=0;j<n;j++) {
         const x=d.x+d.vx*step,z=d.z+d.vz*step,y=d.y+d.vy*step;
@@ -442,6 +451,11 @@ export class WaterTank {
   }
 
   get hasFlow(){return this.drops.length>0||this.wet.size>0||this.jets.geometry.drawRange.count>0;}
+  get shellRadius(){return this.profile.radius;}
+
+  unlockAudio(){this.sound.unlock();}
+  setAudioState(muted:boolean,paused:boolean){this.sound.setState(muted,paused);}
+  setListener(camera:THREE.Camera){this.sound.setListener(camera);}
 
   /** Fills a reusable vector with local water velocity. Returns surface immersion or jet thickness in metres. */
   sampleFlow(x:number,y:number,z:number,out:THREE.Vector3):number{
@@ -495,6 +509,7 @@ export class WaterTank {
     }
     if(this.wet.size){this.poolTime+=dt;if(this.poolTime>=.09){this.poolTime=0;this.spread();}}
     if(this.waves.length||this.ripples.count)this.drawWaves(dt);
+    this.sound.update(dt,this.outlets,this.drops,this.drained);
   }
 
   captureCheckpoint(): WaterCheckpoint {
@@ -530,6 +545,7 @@ export class WaterTank {
       d.volume<0||d.radius<0||[d.born,d.width,d.thick,d.tx,d.tz].some(v=>v!==undefined&&!Number.isFinite(v))||(d.stream!==undefined&&!Number.isInteger(d.stream)))invalid();
     for(const w of saved.waves??[])if(!w||![w.x,w.y,w.z,w.age,w.size,w.angle].every(Number.isFinite)||w.size<=0||w.age<0)invalid();
     for(const [i,volume,bed,px=0,pz=0] of saved.ground)if(!Number.isInteger(i)||i<0||i>=this.pool.length||!Number.isFinite(volume)||volume<0||![bed,px,pz].every(Number.isFinite))invalid();
+    this.sound.reset();
     if(profile!==this.profile){this.fill.geometry.dispose();this.fill.geometry=reservoirGeometry(profile);this.profile=profile;}
     this.roofOpen=this.profile.interior.some(([ix,iz])=>!this.world.solidAt(this.cx+(ix+.5)*CELL,9.625,this.cz+(iz+.5)*CELL));
     this.fieldTime=0;this.volume=saved.volume;this.drained=saved.drained;this.elapsed=saved.elapsed;this.scanTime=saved.scanTime;this.poolTime=saved.poolTime;
@@ -546,6 +562,7 @@ export class WaterTank {
   }
 
   dispose() {
+    this.sound.reset();
     this.scene.remove(this.root);
     for(const mesh of [this.fill,this.sheets,this.droplets,this.foam,this.jets,this.ripples]) {
       mesh.geometry.dispose();(mesh.material as THREE.Material).dispose();if(mesh instanceof THREE.InstancedMesh)mesh.dispose();

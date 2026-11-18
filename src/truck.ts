@@ -1,9 +1,10 @@
 import * as THREE from 'three';
 import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 import type { VoxelWorld } from './voxel';
+import { unlockGameAudio } from './game-audio';
 
 const yellow = 0xe7ab39, sunny = 0xf6c153, ochre = 0xb87826;
-const iron = 0x465153, dark = 0x303b3c, steel = 0x889391, rubber = 0x344041;
+const iron = 0x40484a, dark = 0x272e30, steel = 0x9aa4a2, rubber = 0x222527;
 const cabRoof = 2.69, tireRadius = .62;
 const clamp = THREE.MathUtils.clamp;
 const moveToward = (from:number,to:number,max:number) => from + clamp(to-from,-max,max);
@@ -19,6 +20,7 @@ interface TruckSnapshot {
 class Parts {
   private parts:THREE.BufferGeometry[]=[];
   private add(g:THREE.BufferGeometry,p:THREE.Vector3,q:THREE.Quaternion,c:number) {
+    if(!g.index)g.setIndex(Array.from({length:g.attributes.position.count},(_,i)=>i));
     g.applyQuaternion(q);g.translate(p.x,p.y,p.z);
     const tint=new THREE.Color(c),colors=new Float32Array(g.getAttribute('position').count*3);
     for(let i=0;i<colors.length;i+=3){colors[i]=tint.r;colors[i+1]=tint.g;colors[i+2]=tint.b;}
@@ -30,6 +32,20 @@ class Parts {
   }
   axle(x:number,y:number,z:number,r:number,width:number,color:number,sides=12) {
     this.add(new THREE.CylinderGeometry(r,r,width,sides),new THREE.Vector3(x,y,z),new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0,0,1),Math.PI/2),color);
+  }
+  // Extrude a side elevation to keep bonnets, fenders and bucket cheeks angular.
+  section(x:number,width:number,zy:[number,number][],color:number) {
+    const shape=new THREE.Shape(zy.map(([z,y])=>new THREE.Vector2(-z,y)));
+    const geo=new THREE.ExtrudeGeometry(shape,{depth:width,bevelEnabled:false});
+    geo.translate(0,0,-width/2);geo.rotateY(Math.PI/2);
+    this.add(geo,new THREE.Vector3(x,0,0),new THREE.Quaternion(),color);
+  }
+  panel(corners:[number,number,number][],color:number) {
+    const geo=new THREE.BufferGeometry();
+    geo.setAttribute('position',new THREE.Float32BufferAttribute(corners.flat(),3));
+    geo.setAttribute('uv',new THREE.Float32BufferAttribute([0,0,1,0,1,1,0,1],2));
+    geo.setIndex([0,1,2,0,2,3]);geo.computeVertexNormals();
+    this.add(geo,new THREE.Vector3(),new THREE.Quaternion(),color);
   }
   beam(a:[number,number,number],b:[number,number,number],w:number,h:number,color:number) {
     const p=new THREE.Vector3(...a),v=new THREE.Vector3(...b).sub(p),len=v.length();
@@ -47,94 +63,153 @@ class Parts {
 
 function loaderCab(material:THREE.Material) {
   const p=new Parts();
-  p.box(0,.70,.57,1.45,.38,2.62,dark);
-  p.box(0,.94,1.12,1.46,.33,1.54,ochre);
-  p.box(0,1.295,1.24,1.30,.38,1.30,yellow);
-  p.box(0,1.53,1.29,1.18,.10,1.12,sunny);
-  p.box(0,.77,1.93,1.76,.36,.28,iron);
-  p.box(0,1.18,1.92,1.00,.35,.028,0x424b46);
-  for(let i=0;i<7;i++)p.box(-.41+i*.135,1.18,1.945,.045,.28,.024,0x798079);
-  for(const s of [-1,1]){
-    p.box(s*.735,.91,1.24,.035,.13,1.1,0xe9d282);
-    p.box(s*.79,1.19,1.15,.05,.25,.84,ochre);
-    for(let j=0;j<5;j++)p.box(s*.822,1.21,.91+j*.115,.027,.105,.042,dark);
-    p.box(s*.88,1.23,1.01,.50,.13,1.45,yellow);
-    p.box(s*.83,1.20,1.91,.19,.11,.045,0xa14e39);
-    p.box(s*.72,1.22,-.34,.28,.12,.42,iron);
-    p.box(s*.91,.69,-.04,.36,.085,.45,steel);
-    p.box(s*.78,.90,-.04,.38,.075,.49,steel);
-    p.beam([s*.93,.73,.18],[s*.93,1.42,.18],.048,.048,sunny);
+  p.box(0,.66,.50,1.40,.33,2.69,dark);
+  p.section(0,1.41,[[.37,.78],[1.88,.78],[2.02,1.02],[1.89,1.46],[1.53,1.58],[.54,1.58],[.37,1.42]],yellow);
+  p.section(0,1.22,[[.50,1.57],[1.53,1.57],[1.79,1.48],[1.68,1.59],[1.40,1.65],[.54,1.65]],sunny);
+  p.section(0,1.91,[[1.67,.56],[1.99,.56],[2.09,.66],[2.09,.89],[1.89,1.00],[1.67,.96]],ochre);
+  p.box(0,1.175,1.963,1.09,.31,.085,dark,-.28);
+  for(let i=0;i<5;i++)p.box(0,1.065+i*.050,2.055-i*.014,1.01,.024,.030,0x87918e,-.28);
+  // Slow-moving vehicle triangle mounted on the rear counterweight.
+  p.panel([[-.17,.62,2.097],[.17,.62,2.097],[.012,.87,2.097],[-.012,.87,2.097]],0xb74b29);
+  p.panel([[-.103,.66,2.1],[.103,.66,2.1],[.008,.819,2.1],[-.008,.819,2.1]],0xffbd4c);
+  for (const s of [-1,1]) {
+    p.section(s*.941,.47,[[.41,1.13],[.61,1.35],[1.59,1.35],[1.83,1.12],[1.75,1.09],[1.54,1.255],[.66,1.255],[.48,1.10]],yellow);
+    p.box(s*.710,1.399,1.18,.024,.213,.60,dark);
+    for(let i=0;i<5;i++)p.box(s*.730,1.403,.943+i*.115,.023,.16,.031,0x7e8277,-.27);
+    p.box(s*.711,1.025,.95,.026,.10,.87,0xebc765);
+    p.box(s*.615,1.265,1.958,.205,.139,.104,dark,-.18);
+    p.box(s*.655,1.273,2.014,.083,.085,.028,0xbd3d25,-.18);
+    p.box(s*.569,1.273,2.017,.068,.085,.027,0xf2d8a0,-.18);
+    p.box(s*.77,.83,-.06,.24,.35,.48,dark);
+    p.box(s*.91,.662,-.08,.36,.094,.49,steel);
+    p.box(s*.81,.957,-.08,.31,.092,.49,steel);
+    p.beam([s*.96,.74,.139],[s*.96,1.33,.139],.042,.042,sunny);
+    p.beam([s*.96,1.33,.139],[s*.77,1.50,.139],.042,.042,sunny);
   }
-  // Raised operator cab with glazing, four posts, sill, mirrors and work lights.
-  p.box(0,1.29,-.08,1.43,.22,1.11,yellow);
-  p.box(0,1.51,-.07,1.21,.31,.95,ochre);
-  p.box(0,1.8725,-.08,1.16,.415,.83,0x749795);
-  p.box(0,2.21,-.08,1.16,.26,.83,0x95b5ab);
-  for(const s of [-1,1]){
-    p.box(s*.59,2.03,-.46,.105,.96,.105,dark);
-    p.box(s*.59,2.03,.32,.105,.96,.105,dark);
-    p.box(s*.59,1.66,-.07,.106,.095,.86,iron);
-    p.box(s*.59,2.42,-.07,.106,.070,.88,iron);
-    p.box(s*.602,1.86,.15,.062,.037,.13,0xd1c9a2);
-    p.beam([s*.61,2.29,-.41],[s*.82,2.37,-.60],.040,.040,iron);
-    p.box(s*.84,2.34,-.60,.078,.155,.115,dark);
-    p.box(s*.84,2.34,-.536,.063,.12,.017,0xb3c7c3);
-    p.box(s*.51,2.53,-.61,.22,.13,.14,iron);
-    p.box(s*.51,2.53,-.69,.162,.082,.025,0xffedb5);
+  // Glazing is separate from the rollover frame; the seat and steering wheel are visible inside.
+  p.section(0,1.38,[[-.64,1.17],[.48,1.17],[.51,1.43],[.35,1.54],[-.46,1.54],[-.64,1.45]],yellow);
+  p.box(0,1.548,-.053,1.23,.045,.981,dark);
+  p.box(0,1.63,.08,.31,.16,.36,iron);
+  p.box(0,1.74,.023,.53,.10,.40,0x353a3c);
+  p.box(0,1.948,.19,.51,.36,.095,0x373e40,.12);
+  p.box(0,2.16,.212,.31,.115,.092,0x41494b,.12);
+  p.box(0,1.72,-.444,.96,.20,.20,0x343e42,.14);
+  p.beam([0,1.61,-.41],[0,1.887,-.263],.065,.065,iron);
+  const ringY=1.899,ringZ=-.26;
+  for(let i=0;i<8;i++){
+    const at=(angle:number):[number,number,number]=>[Math.cos(angle)*.185,ringY+Math.sin(angle)*.092,ringZ+Math.sin(angle)*.145];
+    p.beam(at(i*Math.PI/4),at((i+1)*Math.PI/4),.028,.030,dark);
+    if(i%3===0)p.beam([0,ringY,ringZ],at(i*Math.PI/4),.023,.022,iron);
   }
-  p.box(0,2.03,-.505,.061,.81,.042,0x536866);
-  p.box(0,2.50,-.075,1.37,.10,1.08,iron);
-  p.box(0,2.595,-.08,1.49,.13,1.16,sunny);
-  p.box(0,2.666,-.08,1.34,.046,1.01,0xf0b341);
-  p.box(.42,2.71,.14,.16,.07,.16,iron);
-  p.box(.42,2.80,.14,.124,.13,.124,0xef9636);
-  p.box(-.49,1.82,.85,.117,.59,.116,dark);
-  p.box(-.49,2.105,.82,.15,.082,.19,steel);
-  return p.finish(material,'Cab and engine');
+  p.beam([.32,1.57,.08],[.35,1.86,.012],.035,.035,iron);
+  p.box(.35,1.86,.012,.06,.058,.074,dark);
+  for(const s of [-1,1]){
+    const x=s*.599;
+    p.beam([x,1.49,-.59],[x,2.56,-.365],.094,.087,dark);
+    p.beam([x,1.49,.404],[x,2.56,.359],.093,.09,dark);
+    p.beam([x,1.573,-.578],[x,1.573,.39],.083,.059,iron);
+    p.box(s*.625,1.79,.22,.050,.034,.105,steel);
+    p.beam([s*.61,2.36,-.40],[s*.85,2.47,-.55],.038,.038,iron);
+    p.box(s*.87,2.42,-.55,.084,.17,.12,dark);
+    p.box(s*.87,2.42,-.483,.063,.139,.018,0xb3c7c3);
+    p.box(s*.48,2.543,-.481,.20,.118,.102,dark);
+    p.box(s*.48,2.546,-.54,.150,.076,.02,0xffebbd);
+    p.beam([s*.38,2.39,.381],[s*.06,1.68,.403],.026,.024,iron);
+  }
+  p.box(0,2.528,-.012,1.345,.099,.988,dark);
+  p.section(0,1.42,[[-.546,2.575],[.53,2.575],[.47,2.671],[-.43,2.671]],sunny);
+  p.box(.40,2.699,.18,.14,.051,.14,dark);
+  p.box(.40,2.765,.18,.107,.099,.107,0xed8a25);
+  p.box(-.46,1.85,.868,.103,.52,.106,dark);
+  p.box(-.46,2.10,.903,.13,.068,.19,iron);
+  return p.finish(material,'Cab, controls and engine hood');
+}
+
+function cabWindows(material:THREE.Material) {
+  const p=new Parts(),left=-.584,right=.584;
+  for(const x of [left,right]){
+    p.panel([[x,1.595,-.56],[x,1.595,.393],[x,2.485,.354],[x,2.485,-.373]],0xc0d8dc);
+  }
+  p.panel([[left,1.593,-.566],[right,1.593,-.566],[right,2.482,-.379],[left,2.482,-.379]],0xc2d9db);
+  p.panel([[right,1.594,.399],[left,1.594,.399],[left,2.48,.358],[right,2.48,.358]],0x9ab9bd);
+  const mesh=p.finish(material,'Loader safety glass');mesh.castShadow=false;return mesh;
+}
+
+function seatedOperator(material:THREE.Material) {
+  const p=new Parts(),workwear=0x34444d,vest=0xdf7434,reflector=0xe1dba8,skin=0xb38162;
+  p.box(0,1.784,-.036,.325,.137,.33,workwear);
+  p.box(0,1.964,.018,.351,.286,.209,vest,.035);
+  p.box(0,1.929,.019,.356,.043,.218,reflector,.035);
+  p.box(0,2.125,.021,.111,.077,.13,skin);
+  p.box(0,2.220,.014,.214,.159,.186,skin);
+  p.box(0,2.250,.106,.203,.079,.026,0x534335);
+  p.box(0,2.303,.002,.263,.039,.251,0xdad9bf);
+  p.box(0,2.352,.019,.216,.07,.189,0xe4e3cf);
+  for(const s of [-1,1]){
+    p.box(s*.112,2.037,.019,.045,.093,.217,reflector,.035);
+    p.beam([s*.17,2.049,.023],[s*.221,1.935,-.075],.098,.097,workwear);
+    p.beam([s*.221,1.935,-.075],[s*.166,1.903,-.231],.067,.067,skin);
+    p.box(s*.163,1.908,-.228,.069,.065,.075,skin);
+    p.beam([s*.097,1.788,.006],[s*.108,1.736,-.225],.13,.12,workwear);
+  }
+  return p.finish(material,'Seated operator');
 }
 
 function liftArms(material:THREE.Material) {
   const p=new Parts();
-  p.box(0,.75,-.58,1.25,.42,1.37,ochre);
-  p.box(0,.96,-.55,1.29,.16,1.22,yellow);
+  p.section(0,1.25,[[-1.42,.64],[-.43,.59],[-.38,.90],[-.67,1.08],[-1.20,1.06]],ochre);
+  p.box(0,.76,-.40,.61,.28,.49,iron);
   for(const s of [-1,1]){
-    const x=s*.62;
-    p.beam([x,1.31,-.39],[x,1.43,-1.19],.195,.20,sunny);
-    p.beam([x,1.43,-1.19],[x,.62,-2.16],.185,.20,yellow);
-    p.beam([x,.77,-.48],[x,1.11,-1.49],.105,.105,dark);
-    p.beam([x,1.03,-1.23],[x,1.16,-1.64],.066,.066,steel);
-    for(const [y,z] of [[1.30,-.40],[1.40,-1.18],[.62,-2.13]])p.axle(x,y,z,.113,.25,iron);
-    p.box(s*.93,1.21,-.86,.48,.112,1.11,yellow);
+    const x=s*.598;
+    p.section(x,.177,[[-.39,1.05],[-.55,1.40],[-1.05,1.62],[-1.28,1.56],[-2.166,.71],[-2.12,.50],[-1.10,1.30],[-.55,1.14]],yellow);
+    p.axle(x,1.294,-.548,.126,.216,iron);
+    p.axle(x,1.294,-.548,.074,.24,steel);
+    p.axle(x,.617,-2.12,.119,.218,iron);
+    p.axle(x,.617,-2.12,.071,.233,steel);
+    p.beam([s*.419,.78,-.351],[s*.419,1.07,-1.05],.106,.106,dark);
+    p.beam([s*.419,1.04,-.986],[s*.419,1.344,-1.544],.06,.061,steel);
+    p.section(s*.945,.45,[[-1.49,1.12],[-1.30,1.34],[-.56,1.34],[-.36,1.19],[-.415,1.13],[-.60,1.25],[-1.25,1.25],[-1.429,1.08]],yellow);
+    p.box(s*.904,1.38,-1.259,.256,.162,.161,dark,-.12);
+    p.box(s*.904,1.385,-1.346,.194,.105,.029,0xffe8b3,-.12);
   }
-  p.box(0,1.34,-1.25,1.29,.105,.16,iron);
-  p.box(0,.63,-2.14,1.38,.15,.16,dark);
-  // Open-topped scoop; the dark worn lip and individual teeth read from street level.
-  p.box(0,.36,-2.37,2.31,.11,.83,iron,-.09);
-  p.box(0,.57,-2.04,2.30,.60,.14,yellow,-.22);
-  p.box(0,.87,-2.05,2.34,.09,.18,sunny,-.15);
-  for(const s of [-1,1]) {
-    p.box(s*1.098,.53,-2.34,.11,.36,.67,ochre,-.19);
-    p.box(s*1.098,.70,-2.18,.13,.21,.27,yellow,-.22);
+  p.box(0,1.442,-1.165,1.18,.144,.145,ochre);
+  p.beam([0,.98,-.67],[0,1.24,-1.35],.156,.161,iron);
+  p.beam([0,1.235,-1.314],[0,1.348,-1.625],.079,.083,steel);
+  p.beam([0,1.335,-1.615],[0,.822,-2.008],.112,.11,ochre);
+  // A continuous folded bucket with deep cheeks, heel, wear edge and replaceable teeth.
+  p.section(0,2.21,[[-2.02,.923],[-1.966,.90],[-1.978,.52],[-2.12,.331],[-2.74,.25],[-2.79,.303],[-2.19,.416],[-2.097,.54]],0x555f60);
+  for(const s of [-1,1]){
+    p.section(s*1.104,.102,[[-2.037,.927],[-1.982,.888],[-1.989,.5],[-2.13,.326],[-2.775,.253],[-2.75,.36],[-2.48,.545]],ochre);
+    p.beam([s*1.11,.911,-2.042],[s*1.11,.369,-2.747],.111,.045,yellow);
   }
-  p.box(0,.265,-2.75,2.35,.105,.17,0x697475);
-  for(let i=0;i<6;i++)p.box(-.96+i*.384,.244,-2.87,.138,.07,.22,0x92978a,-.07);
-  return p.finish(material,'Articulated front and bucket');
+  p.box(0,.914,-2.024,2.33,.082,.129,yellow);
+  p.box(0,.299,-2.737,2.30,.073,.174,steel,-.12);
+  for(let i=0;i<6;i++)p.section(-.96+i*.384,.132,[[-2.66,.254],[-2.71,.324],[-2.93,.254],[-2.957,.212],[-2.836,.216]],0xa0a39b);
+  return p.finish(material,'Steering knuckle, hydraulic arms and scoop');
 }
 
 function loaderTire(material:THREE.Material) {
   const p=new Parts();
-  p.axle(0,0,0,.583,.379,rubber,16);p.axle(0,0,0,.476,.419,0x303b3b,16);
-  p.axle(0,0,0,.303,.442,ochre);p.axle(0,0,0,.224,.466,yellow);p.axle(0,0,0,.105,.486,iron);
+  p.axle(0,0,0,.574,.373,rubber,20);
+  p.axle(0,0,0,.512,.424,0x303234,20);
+  p.axle(0,0,0,.411,.44,0x26282a,20);
+  p.axle(0,0,0,.315,.458,ochre,16);
+  p.axle(0,0,0,.26,.467,0x8e692f,16);
+  p.axle(0,0,0,.188,.480,sunny);
+  p.axle(0,0,0,.092,.513,iron,8);
   for(let j=0;j<16;j++){
     const a=j*Math.PI/8;
-    p.box(0,Math.cos(a)*.587,Math.sin(a)*.587,.398,.075,.132,j%2?0x435051:0x3b4748,a);
+    for(const s of [-1,1]){
+      p.box(s*.101,Math.cos(a)*.582,Math.sin(a)*.582,.232,.078,.127,j%2?0x353739:0x3a3b3c,a,s*.47);
+    }
   }
-  for(let i=0;i<6;i++)p.axle(0,Math.cos(i*Math.PI/3)*.159,Math.sin(i*Math.PI/3)*.159,.022,.474,steel,6);
-  return p.finish(material,'Loader tire');
+  for(let i=0;i<8;i++)p.axle(0,Math.cos(i*Math.PI/4)*.216,Math.sin(i*Math.PI/4)*.216,.024,.486,steel,6);
+  return p.finish(material,'Lugged loader tire and hub');
 }
 
 class Diesel {
   private context?:AudioContext;
+  private master?:GainNode;
   private gain?:GainNode;
   private motor?:OscillatorNode;
   private idle?:OscillatorNode;
@@ -143,28 +218,61 @@ class Diesel {
   private paused=false;
   private target=0;
   private lastImpact=-1;
+  private nextReverse=0;
+  private nextBrake=0;
+  private braking=false;
+  private brakeAir?:AudioBuffer;
   start() {
-    if(typeof AudioContext==='undefined')return;
     if(!this.context){
-      const ctx=this.context=new AudioContext();
-      this.gain=ctx.createGain();this.gain.gain.value=0;this.gain.connect(ctx.destination);
+      const ctx=unlockGameAudio();if(!ctx)return;
+      this.context=ctx;
+      this.master=ctx.createGain();this.master.gain.value=this.muted||this.paused?0:1;this.master.connect(ctx.destination);
+      this.gain=ctx.createGain();this.gain.gain.value=0;this.gain.connect(this.master);
       this.filter=ctx.createBiquadFilter();this.filter.type='lowpass';this.filter.frequency.value=180;this.filter.Q.value=.5;this.filter.connect(this.gain);
       this.motor=ctx.createOscillator();this.motor.type='sawtooth';this.motor.connect(this.filter);this.motor.start();
       this.idle=ctx.createOscillator();this.idle.type='triangle';this.idle.connect(this.filter);this.idle.start();
     }
     if(this.context.state==='suspended')void this.context.resume().catch(()=>{});
   }
-  tick(speed:number,throttle:number,driving:boolean) {
+  tick(speed:number,throttle:number,driving:boolean,brake=false) {
     if(!this.context)return;
     const t=this.context.currentTime;
     const load=Math.min(1,Math.abs(speed)/10+.19*Math.abs(throttle));
     this.motor!.frequency.setTargetAtTime(33+load*40,t,.08);
     this.idle!.frequency.setTargetAtTime(52+load*42,t,.11);
     this.filter!.frequency.setTargetAtTime((driving?173:110)+load*290,t,.12);
-    this.target=driving?.034+load*.022:.007;
-    this.volume();
+    this.target=driving?.034+load*.022:0;
+    this.gain!.gain.setTargetAtTime(this.target,t,.09);
+    const reversing=driving&&speed<-.65&&throttle<0;
+    if(reversing&&!this.muted&&!this.paused&&t>=this.nextReverse){
+      this.reverseAlarm(t);this.nextReverse=t+1.42;
+    }
+    const slowing=driving&&brake;
+    if(slowing&&!this.braking&&Math.abs(speed)>2&&!this.muted&&!this.paused&&t>=this.nextBrake){
+      this.brakeHiss(t);this.nextBrake=t+.85;
+    }
+    this.braking=slowing;
   }
-  private volume(){if(this.context)this.gain!.gain.setTargetAtTime(this.muted||this.paused?0:this.target,this.context.currentTime,.065);}
+  private reverseAlarm(t:number){
+    const ctx=this.context!,tone=ctx.createOscillator(),gain=ctx.createGain();
+    tone.type='sine';tone.frequency.value=824;
+    gain.gain.setValueAtTime(.0001,t);gain.gain.linearRampToValueAtTime(.030,t+.021);
+    gain.gain.setValueAtTime(.030,t+.14);gain.gain.exponentialRampToValueAtTime(.0001,t+.18);
+    tone.connect(gain);gain.connect(this.master!);
+    tone.onended=()=>{tone.disconnect();gain.disconnect();};tone.start(t);tone.stop(t+.19);
+  }
+  private brakeHiss(t:number){
+    const ctx=this.context!,source=ctx.createBufferSource(),band=ctx.createBiquadFilter(),gain=ctx.createGain();
+    if(!this.brakeAir){
+      this.brakeAir=ctx.createBuffer(1,Math.ceil(ctx.sampleRate*.22),ctx.sampleRate);
+      const data=this.brakeAir.getChannelData(0);for(let i=0;i<data.length;i++)data[i]=Math.random()*2-1;
+    }
+    source.buffer=this.brakeAir;band.type='bandpass';band.frequency.value=1510;band.Q.value=.65;
+    gain.gain.setValueAtTime(.001,t);gain.gain.linearRampToValueAtTime(.082,t+.018);gain.gain.exponentialRampToValueAtTime(.0001,t+.21);
+    source.connect(band);band.connect(gain);gain.connect(this.master!);
+    source.onended=()=>{source.disconnect();band.disconnect();gain.disconnect();};source.start(t);
+  }
+  private volume(){if(this.context)this.master!.gain.setTargetAtTime(this.muted||this.paused?0:1,this.context.currentTime,.012);}
   hit(speed:number,side:number) {
     const ctx=this.context;
     if(!ctx||this.muted||this.paused||speed<2.8||ctx.currentTime-this.lastImpact<.14)return;
@@ -173,19 +281,19 @@ class Diesel {
     const tone=ctx.createOscillator(),gain=ctx.createGain(),pan=ctx.createStereoPanner();
     tone.type='triangle';tone.frequency.setValueAtTime(126+load*42,t);tone.frequency.exponentialRampToValueAtTime(37,t+.17);
     gain.gain.setValueAtTime(.015+load*.12,t);gain.gain.exponentialRampToValueAtTime(.0001,t+.22);
-    pan.pan.value=clamp(side*.55,-1,1);tone.connect(gain);gain.connect(pan);pan.connect(ctx.destination);
+    pan.pan.value=clamp(side*.55,-1,1);tone.connect(gain);gain.connect(pan);pan.connect(this.master!);
     tone.onended=()=>{tone.disconnect();gain.disconnect();pan.disconnect();};tone.start(t);tone.stop(t+.23);
   }
   setMuted(b:boolean){this.muted=b;this.volume();}
   setPaused(b:boolean){this.paused=b;this.volume();}
   dispose(){
     this.motor?.stop();this.idle?.stop();
-    if(this.context)void this.context.close().catch(()=>{});
+    this.motor?.disconnect();this.idle?.disconnect();this.filter?.disconnect();this.gain?.disconnect();this.master?.disconnect();
   }
 }
 
 export class ConstructionTruck {
-  readonly position=new THREE.Vector3(-5.85,0,12.25);
+  readonly position=new THREE.Vector3(-5.88,0,11.32);
   driving=false;
   speed=0;
   facing=0;
@@ -194,6 +302,8 @@ export class ConstructionTruck {
   private readonly front=new THREE.Group();
   private readonly wheels:THREE.Mesh[]=[];
   private readonly material=new THREE.MeshLambertMaterial({vertexColors:true});
+  private readonly operator=seatedOperator(this.material);
+  private readonly glass=new THREE.MeshPhongMaterial({vertexColors:true,transparent:true,opacity:.26,shininess:74,depthWrite:false,side:THREE.DoubleSide,forceSinglePass:true});
   private readonly diesel=new Diesel();
   private readonly scratch=new THREE.Vector3();
   private readonly aim=new THREE.Vector3();
@@ -225,9 +335,10 @@ export class ConstructionTruck {
   private readonly probes:number[][]=[];
   constructor(scene:THREE.Scene,private readonly world:VoxelWorld) {
     this.chassis.name='Waiver Bay works loader';this.front.name='Steering joint';
-    const cab=loaderCab(this.material),arms=liftArms(this.material),tire=loaderTire(this.material);
-    this.geometries=[cab.geometry,arms.geometry,tire.geometry];
-    this.chassis.add(cab,this.front);this.front.add(arms);
+    const cab=loaderCab(this.material),panes=cabWindows(this.glass),arms=liftArms(this.material),tire=loaderTire(this.material);
+    this.operator.visible=false;
+    this.geometries=[cab.geometry,panes.geometry,arms.geometry,tire.geometry,this.operator.geometry];
+    this.chassis.add(cab,panes,this.operator,this.front);this.front.add(arms);
     this.tireLocations.forEach(([x,z],i)=>{
       const wheel=i===0?tire:tire.clone();wheel.position.set(x,tireRadius,z);
       (z<0?this.front:this.chassis).add(wheel);this.wheels.push(wheel);
@@ -276,8 +387,8 @@ export class ConstructionTruck {
     const reach=target.length();
     return !this.world.raycast(eye,target,Math.max(0,reach-.25));
   }
-  enter(){this.driving=true;this.cameraReady=false;this.diesel.start();}
-  exit(){this.driving=false;this.speed=0;this.pressure=0;this.diesel.tick(0,0,false);this.cameraReady=false;}
+  enter(){this.driving=true;this.operator.visible=true;this.cameraReady=false;this.diesel.start();}
+  exit(){this.driving=false;this.operator.visible=false;this.speed=0;this.pressure=0;this.diesel.tick(0,0,false);this.cameraReady=false;}
   setMuted(b:boolean){this.diesel.setMuted(b);}
   setPaused(b:boolean){this.diesel.setPaused(b);}
   private groundAt(x:number,z:number,ceiling:number):number|null {
@@ -296,7 +407,7 @@ export class ConstructionTruck {
   findExit():THREE.Vector3|null {
     for(const [x,z] of [[-1.63,.03],[1.63,.03],[-1.76,1.0],[1.76,1.0],[0,2.58],[-1.77,-1.4],[1.77,-1.4],[0,-3.45],[-2.19,1.90],[2.19,1.90]]) {
       const p=this.localPoint(x,0,z,new THREE.Vector3());
-      if(Math.abs(p.x)>48.6||Math.abs(p.z)>48.6)continue;
+      if(Math.abs(p.x)>48.6||p.z < -58.6||p.z>48.6)continue;
       const floor=this.groundAt(p.x,p.z,this.position.y+1);
       if(floor!==null&&this.room(p.x,floor,p.z))return p.setY(floor+.024);
     }
@@ -379,7 +490,7 @@ export class ConstructionTruck {
     const yaw=this.facing-this.speed*this.turn*dt*.46/(1+Math.abs(this.speed)*.052)+this.yawKick*dt;
     this.yawKick*=Math.exp(-dt*5.8);this.impactLean*=Math.exp(-dt*6.5);
     const px=clamp(this.position.x-Math.sin(yaw)*this.speed*dt+this.pushX*dt,-46,46);
-    const pz=clamp(this.position.z-Math.cos(yaw)*this.speed*dt+this.pushZ*dt,-46,46);
+    const pz=clamp(this.position.z-Math.cos(yaw)*this.speed*dt+this.pushZ*dt,-56,46);
     this.pushX*=Math.exp(-dt*4);this.pushZ*=Math.exp(-dt*4);
     if(Math.abs(px-this.position.x)+Math.abs(pz-this.position.z)+Math.abs(yaw-this.facing)<.00003)return;
     if(this.contactAt(px,pz,yaw)){
@@ -404,8 +515,8 @@ export class ConstructionTruck {
   }
   private cameraFollow(camera:THREE.PerspectiveCamera,dt:number) {
     const speed=Math.min(1,Math.abs(this.speed)/10.8);
-    const ideal=this.localPoint(.28,4.10+speed*.45,6.50+speed*.70,this.chase);
-    const focus=this.localPoint(0,1.49,-.89-speed*.35,this.aim);
+    const ideal=this.localPoint(5.08-speed*2.52,2.96+speed*.69,4.16+speed*2.20,this.chase);
+    const focus=this.localPoint(0,1.29,-.68-speed*.64,this.aim);
     if(!this.cameraReady){this.camFocus.copy(focus);camera.position.copy(ideal);this.cameraReady=true;}
     else {this.camFocus.lerp(focus,1-Math.exp(-dt*12));camera.position.lerp(ideal,1-Math.exp(-dt*6.5));}
     // Probe the smoothed chase position as well; a nearby wall must never hide the truck.
@@ -446,7 +557,7 @@ export class ConstructionTruck {
       this.impulse.set(-Math.sin(this.facing)*this.speed,0,-Math.cos(this.facing)*this.speed);
       this.world.pushDebris(this.localPoint(0,.53,z,this.scratch),1.35,{velocity:this.impulse});
     }
-    this.diesel.tick(this.speed,input.forward,this.driving);
+    this.diesel.tick(this.speed,input.forward,this.driving,input.brake);
     if(this.driving)this.cameraFollow(camera,dt);
   }
   saveState():TruckSnapshot {
@@ -458,11 +569,11 @@ export class ConstructionTruck {
   restoreState(s:TruckSnapshot) {
     this.position.fromArray(s.position);this.facing=s.facing;this.speed=s.speed;this.turn=s.turn;this.wheelAngle=s.wheels;
     this.fall=s.fall;this.jolt=s.jolt;this.pushX=s.pushX;this.pushZ=s.pushZ;this.pressure=s.pressure;this.removed=s.removed;
-    this.driving=s.driving;this.cameraReady=false;this.impactKeep=s.impactKeep;this.clock=s.clock;
+    this.driving=s.driving;this.operator.visible=this.driving;this.cameraReady=false;this.impactKeep=s.impactKeep;this.clock=s.clock;
     this.rampPitch=s.rampPitch;this.rampRoll=s.rampRoll;
     this.yawKick=s.yawKick??0;this.impactLean=s.impactLean??0;this.sweepTime=s.sweepTime??0;
     if(this.driving)this.diesel.start();
     this.pose();
   }
-  dispose(){this.chassis.removeFromParent();this.geometries.forEach(g=>g.dispose());this.material.dispose();this.diesel.dispose();}
+  dispose(){this.chassis.removeFromParent();this.geometries.forEach(g=>g.dispose());this.material.dispose();this.glass.dispose();this.diesel.dispose();}
 }

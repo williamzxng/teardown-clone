@@ -217,9 +217,9 @@ export class BreakableProps {
     return this.bodies.map(b=>({position:triple(b.position),rotation:triple(b.rotation),velocity:triple(b.velocity),
       spin:triple(b.spin),broken:b.broken,asleep:b.asleep}));
   }
-  restoreState(saved:SavedBody[],legacy=false){
+  restoreState(saved:SavedBody[],legacyCount?:number){
     const isTriple=(v:unknown)=>Array.isArray(v)&&v.length===3&&v.every(Number.isFinite);
-    if(!Array.isArray(saved)||(saved.length!==this.bodies.length&&!(legacy&&saved.length===64))||!saved.every(s=>s
+    if(!Array.isArray(saved)||(saved.length!==this.bodies.length&&saved.length!==legacyCount)||!saved.every(s=>s
       &&[s.position,s.rotation,s.velocity,s.spin].every(isTriple)
       &&typeof s.broken==='boolean'&&typeof s.asleep==='boolean'))throw Error('Invalid prop checkpoint');
     saved.forEach((s,i)=>{
@@ -227,7 +227,7 @@ export class BreakableProps {
       b.position.fromArray(s.position);b.rotation.set(...s.rotation);b.velocity.fromArray(s.velocity);b.spin.fromArray(s.spin);
       b.broken=s.broken;b.asleep=s.asleep;this.pose(b);
     });
-    if(legacy)this.fitLegacyTown(saved.length);
+    if(saved.length<this.bodies.length)this.fitLegacyTown(saved.length);
   }
   fitLegacyTown(start=0){
     for(const b of this.bodies.slice(start)){

@@ -2,6 +2,7 @@ import * as THREE from 'three';
 
 export type MaterialKind = 'brick' | 'wood' | 'glass' | 'metal' | 'plaster' | 'stone' | 'foliage' | 'ceramic' | 'paper';
 export interface Impact { velocity: THREE.Vector3; side?: number; }
+type RubbleImpact=(kind:MaterialKind,at:THREE.Vector3,energy:number)=>void;
 
 export const VOXEL_SIZE = 0.25;
 const SIZE = VOXEL_SIZE;
@@ -30,7 +31,15 @@ const faces: Face[] = [
 const AXIS_STEPS = [1, Y_STEP, Z_STEP];
 const toughness: Record<MaterialKind,number> = { brick: .73, wood: .44, glass: .18, metal: .94, plaster: .45, stone: .88, foliage: .26, ceramic: .14, paper: .09 };
 
-interface Surface { color: THREE.Color; material: MaterialKind; group: string; }
+interface PaintOrigin { source:number; turn:number }
+interface Surface { color: THREE.Color; material: MaterialKind; group: string; paint?:PaintOrigin; }
+// Rotations that preserve cube faces when a falling section settles back into the grid.
+const cubeTurns:THREE.Quaternion[]=[];
+const axes=[new THREE.Vector3(1,0,0),new THREE.Vector3(0,1,0),new THREE.Vector3(0,0,1),
+  new THREE.Vector3(-1,0,0),new THREE.Vector3(0,-1,0),new THREE.Vector3(0,0,-1)];
+for(const right of axes)for(const up of axes)if(right.dot(up)===0){
+  cubeTurns.push(new THREE.Quaternion().setFromRotationMatrix(new THREE.Matrix4().makeBasis(right,up,right.clone().cross(up))));
+}
 interface RayHit { point: THREE.Vector3; normal: THREE.Vector3; material: MaterialKind; }
 interface Chunk { cells: Set<number>; mesh?: THREE.Mesh; }
 interface FallingPiece {
@@ -73,7 +82,7 @@ interface FractureImpulse { center: Triple; velocity: Triple; radius: number; }
 export interface WorldCheckpoint {
   version: 1;
   cells: CellSnapshot;
-  palette: { hex: number; kind: MaterialKind; group: string }[];
+  palette: { hex: number; kind: MaterialKind; group: string; paint?:PaintOrigin }[];
   foundations: [string, number][];
   supportSeeds: [string, Float64Array][];
   falling: SectionSnapshot[];
@@ -158,7 +167,7 @@ class RubbleField {
   private readonly shade = new THREE.Color();
   private nextSlot = 0;
 
-  constructor(scene: THREE.Scene,private readonly occupied: (x:number,y:number,z:number)=>boolean) {
+  constructor(scene: THREE.Scene,private readonly occupied: (x:number,y:number,z:number)=>boolean,private readonly impact:RubbleImpact) {
     this.mesh.name='Material rubble';
     this.mesh.count=0;
     this.mesh.frustumCulled=false;
@@ -385,6 +394,7 @@ class RubbleField {
           const floor=this.groundUnder(p,oldBottom,nextY-half);
           if(nextY-half<=floor.height){
             pos.y=floor.height+half;
+            if(v.y< -1.35)this.impact(p.material,pos,-v.y*Math.min(1.4,.38+p.size.length()));
             if(p.bounces<3 && -v.y*response.rebound>.63){
               p.bounces++;v.y*=-response.rebound*rand(.83,1.1);v.x*=.69;v.z*=.69;
               p.spin.multiplyScalar(.46);p.spin.x+=v.z*.58;p.spin.z-=v.x*.58;continue;
@@ -450,6 +460,24 @@ class RubbleField {
 }
 
 export class VoxelWorld {
+  onRubbleImpact?:RubbleImpact;
+  private paintGroups=new Map<number,string>();
+  private movedPaint=new Map<number,{key:number;group:string;turn:number}>();
+  registerPaint(position:THREE.Vector3, fallbackGroup?:string){
+    const key=pack(Math.floor(position.x/SIZE),Math.floor(position.y/SIZE),Math.floor(position.z/SIZE));
+    const group=fallbackGroup??this.cells.get(key)?.group;
+    if(group)this.paintGroups.set(key,group);
+    return key;
+  }
+  locatePaint(source:number){
+    const moved=this.movedPaint.get(source),key=moved?.key??source,group=moved?.group??this.paintGroups.get(source);
+    if(!group)return null;
+    const center=new THREE.Vector3((xOf(key)+.5)*SIZE,(yOf(key)+.5)*SIZE,(zOf(key)+.5)*SIZE);
+    const turn=cubeTurns[moved?.turn??0];
+    if(this.cells.get(key)?.group===group)return {center,turn,carrier:null};
+    for(const p of this.falling)if(p.cells.get(key)?.group===group)return {center:center.sub(p.origin),turn,carrier:p.mesh};
+    return null;
+  }
   geometryRevision=0;
   waterFlow?:FlowSampler;
   hasWaterFlow?:()=>boolean;
@@ -474,7 +502,7 @@ export class VoxelWorld {
   private rubbleGroup = 0;
 
   constructor(private readonly scene: THREE.Scene) {
-    this.fragments=new RubbleField(scene,(x,y,z)=>this.solidAt(x,y,z));
+    this.fragments=new RubbleField(scene,(x,y,z)=>this.solidAt(x,y,z),(kind,p,energy)=>this.onRubbleImpact?.(kind,p,energy));
   }
 
   box(x0: number, y0: number, z0: number, x1: number, y1: number, z1: number, color: number, material: MaterialKind = 'plaster', group = 'town'): void {
@@ -531,6 +559,9 @@ export class VoxelWorld {
 
   solidAt(x: number, y: number, z: number): boolean {
     return this.cells.has(pack(Math.floor(x / SIZE), Math.floor(y / SIZE), Math.floor(z / SIZE)));
+  }
+  materialAt(x:number,y:number,z:number){
+    return this.cells.get(pack(Math.floor(x/SIZE),Math.floor(y/SIZE),Math.floor(z/SIZE)))?.material;
   }
 
   raycast(origin: THREE.Vector3, direction: THREE.Vector3, max: number): RayHit | null {
@@ -780,6 +811,7 @@ export class VoxelWorld {
     const reused = new Map<Surface, Surface>();
     let minY = Infinity;
     const slam=Math.max(0,-piece.velocity.y-2.4);
+    if(slam>0)this.onRubbleImpact?.(piece.cells.values().next().value?.material??'stone',contact,slam+2);
     const breakLimit=slam>0?Math.min(22,Math.floor(Math.sqrt(piece.cells.size)*slam*.26)):0;
     let broken=0;
     for (const [key, original] of piece.cells) {
@@ -795,12 +827,21 @@ export class VoxelWorld {
       if (this.cells.has(pack(x, y, z))) continue;
       let surface = reused.get(original);
       if (!surface) { surface = { ...original, group }; reused.set(original, surface); }
+      const source=original.paint?.source??(this.paintGroups.get(key)===original.group?key:undefined);
+      if(source!==undefined){
+        const q=piece.mesh.quaternion.clone().multiply(cubeTurns[original.paint?.turn??0]);
+        let turn=0;
+        for(let i=1;i<cubeTurns.length;i++)if(Math.abs(q.dot(cubeTurns[i]))>Math.abs(q.dot(cubeTurns[turn])))turn=i;
+        surface={...surface,paint:{source,turn}};
+        this.movedPaint.set(source,{key:pack(x,y,z),group,turn});
+      }
       this.write(x, y, z, surface);
       minY = Math.min(minY, y);
     }
     if(Number.isFinite(minY))this.foundations.set(group, minY);
     this.scene.remove(piece.mesh);
     piece.mesh.geometry.dispose();
+    if(!this.dirty.size)this.geometryRevision++;
   }
 
   update(dt: number): void {
@@ -832,7 +873,7 @@ export class VoxelWorld {
         let index = indices.get(surface);
         if (index === undefined) {
           index = palette.length;
-          palette.push({ hex: surface.color.getHex(), kind: surface.material, group: surface.group });
+          palette.push({ hex: surface.color.getHex(), kind: surface.material, group: surface.group, ...(surface.paint?{paint:surface.paint}:{}) });
           indices.set(surface, index);
         }
         keys[i] = key; surfaces[i++] = index;
@@ -862,7 +903,8 @@ export class VoxelWorld {
     const palette: Surface[] = saved.palette.map(s => {
       if (!s || !Object.hasOwn(toughness,s.kind) || typeof s.group !== 'string' || s.group.length > 512 ||
           !Number.isInteger(s.hex) || s.hex < 0 || s.hex > 0xffffff) invalid();
-      return { color: new THREE.Color(s.hex), material: s.kind, group: s.group };
+      if(s.paint&&(!Number.isSafeInteger(s.paint.source)||!Number.isInteger(s.paint.turn)||!cubeTurns[s.paint.turn]))invalid();
+      return { color: new THREE.Color(s.hex), material: s.kind, group: s.group, paint:s.paint };
     });
     let count = 0;
     const validKey = (key:number) => Number.isSafeInteger(key) && key >= 0 && key < Z_STEP*Y_STEP;
@@ -897,6 +939,10 @@ export class VoxelWorld {
     for(const p of this.falling){p.mesh.removeFromParent();p.mesh.geometry.dispose();}
     this.chunks.clear();this.cells.clear();this.dirty.clear();this.surfaces.clear();this.falling.length=0;
     this.foundations.clear();this.supportSeeds.clear();this.rubbleGroup=saved.rubbleGroup;
+    this.movedPaint.clear();
+    for(const map of [cells,...sections.map(s=>s.cells)])for(const [key,s] of map)if(s.paint){
+      this.movedPaint.set(s.paint.source,{key,group:s.group,turn:s.paint.turn});
+    }
     this.impulses.length=0;
     for(const i of saved.impulses??[])this.impulses.push({center:[...i.center],velocity:[...i.velocity],radius:i.radius});
     for(const s of palette)this.surfaces.set(`${s.color.getHex()}/${s.material}/${s.group}`,s);
