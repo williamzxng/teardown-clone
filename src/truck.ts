@@ -13,7 +13,7 @@ interface TruckSnapshot {
   position:[number,number,number]; facing:number; speed:number; driving:boolean; turn:number;
   wheels:number; fall:number; jolt:number; pushX:number; pushZ:number; pressure:number; removed:number;
   clock:number; impactKeep:number; rampPitch:number; rampRoll:number;
-  yawKick?:number; impactLean?:number; sweepTime?:number;
+  yawKick?:number; impactLean?:number; sweepTime?:number; orbitYaw?:number; orbitElevation?:number; orbitDistance?:number;
 }
 
 // Bake the small rivets, paint panels and tread blocks into a handful of draw calls.
@@ -275,12 +275,13 @@ export class ConstructionTruck {
   private readonly diesel=new Diesel();
   private readonly scratch=new THREE.Vector3();
   private readonly aim=new THREE.Vector3();
-  private readonly chase=new THREE.Vector3();
   private readonly direction=new THREE.Vector3();
   private readonly local=new THREE.Vector3();
-  private readonly camFocus=new THREE.Vector3();
+  private cameraDistance=0;
+  private orbitYaw=0;
+  private orbitElevation=.10;
+  private orbitDistance=6.65;
   private readonly contact=new THREE.Vector3();
-  private readonly alternate=new THREE.Vector3();
   private readonly geometries:THREE.BufferGeometry[]=[];
   private turn=0;
   private wheelAngle=0;
@@ -355,7 +356,7 @@ export class ConstructionTruck {
     const reach=target.length();
     return !this.world.raycast(eye,target,Math.max(0,reach-.25));
   }
-  enter(){this.driving=true;this.operator.visible=true;this.cameraReady=false;this.diesel.start();}
+  enter(){this.driving=true;this.operator.visible=true;this.centerCamera();this.diesel.start();}
   exit(){this.driving=false;this.operator.visible=false;this.speed=0;this.pressure=0;this.diesel.tick(0,0,false);this.cameraReady=false;}
   setMuted(b:boolean){this.diesel.setMuted(b);}
   setPaused(b:boolean){this.diesel.setPaused(b);}
@@ -481,37 +482,31 @@ export class ConstructionTruck {
     this.front.rotation.y=-this.turn*.27;
     this.wheels.forEach(w=>w.rotation.x=this.wheelAngle);
   }
+  centerCamera(){
+    this.orbitYaw=0;this.orbitElevation=.10;this.orbitDistance=6.65;this.cameraReady=false;
+  }
+  zoomCamera(amount:number){this.orbitDistance=clamp(this.orbitDistance*Math.exp(amount*.0012),2.8,11);}
+  look(dx:number,dy:number){
+    this.orbitYaw=THREE.MathUtils.euclideanModulo(this.orbitYaw-dx*.00205+Math.PI,2*Math.PI)-Math.PI;
+    this.orbitElevation=clamp(this.orbitElevation+dy*.00205,-1.24,1.37);
+  }
   private cameraFollow(camera:THREE.PerspectiveCamera,dt:number) {
     const speed=Math.min(1,Math.abs(this.speed)/10.8);
-    const ideal=this.localPoint(5.08-speed*2.52,2.96+speed*.69,4.16+speed*2.20,this.chase);
-    const focus=this.localPoint(0,1.29,-.68-speed*.64,this.aim);
-    if(!this.cameraReady){this.camFocus.copy(focus);camera.position.copy(ideal);this.cameraReady=true;}
-    else {this.camFocus.lerp(focus,1-Math.exp(-dt*12));camera.position.lerp(ideal,1-Math.exp(-dt*6.5));}
-    // Probe the smoothed chase position as well; a nearby wall must never hide the truck.
-    this.direction.copy(camera.position).sub(this.camFocus);
-    const distance=this.direction.length();
-    if(distance>.01){
-      this.direction.divideScalar(distance);
-      const hit=this.world.raycast(this.camFocus,this.direction,distance+.18);
-      if(hit){
-        let clear=Math.max(.08,this.camFocus.distanceTo(hit.point)-.24);
-        camera.position.copy(this.camFocus).addScaledVector(this.direction,clear);
-        if(clear<3.0) {
-          // Tight driving spaces favour a high rear-quarter view over parking the lens inside the cab.
-          for(const side of [.12,-3.15,3.15]){
-            const target=this.localPoint(side,5.4,2.35,this.alternate);
-            this.direction.copy(target).sub(this.camFocus);
-            const length=this.direction.length();this.direction.divideScalar(length);
-            const obstruction=this.world.raycast(this.camFocus,this.direction,length+.18);
-            const available=obstruction?Math.max(.08,this.camFocus.distanceTo(obstruction.point)-.24):length;
-            if(available>clear){clear=available;camera.position.copy(this.camFocus).addScaledVector(this.direction,clear);}
-            if(clear>4.2)break;
-          }
-        }
-      }
-    }
-    camera.position.y=Math.max(.22,camera.position.y);
-    camera.lookAt(this.camFocus);camera.updateMatrixWorld();
+    const pivot=this.localPoint(0,2.80,.10,this.aim);
+    const yaw=this.facing+this.orbitYaw, elevation=this.orbitElevation;
+    this.direction.set(Math.sin(yaw)*Math.cos(elevation),Math.sin(elevation),Math.cos(yaw)*Math.cos(elevation));
+    const reach=this.orbitDistance+speed*.85;
+    const length=this.direction.y<0?Math.min(reach,(pivot.y-.25)/-this.direction.y):reach;
+    const hit=this.world.raycast(pivot,this.direction,length+.23);
+    const available=hit?clamp(pivot.distanceTo(hit.point)-.23,0,length):length;
+    // Retract immediately at walls; ease the camera back out after clearing them.
+    if(!this.cameraReady||available<this.cameraDistance)this.cameraDistance=available;
+    else this.cameraDistance+=(available-this.cameraDistance)*(1-Math.exp(-dt*5));
+    this.cameraReady=true;
+    camera.position.copy(pivot).addScaledVector(this.direction,this.cameraDistance);
+    // Steering sets the heading. Cab roll and the player's last look angle never tilt the horizon.
+    camera.rotation.set(-elevation-.055,yaw,0,'YXZ');
+    camera.updateMatrixWorld();
   }
   update(dt:number,input:TruckInput,camera:THREE.PerspectiveCamera) {
     dt=clamp(dt,0,.12);this.clock+=dt;
@@ -532,7 +527,7 @@ export class ConstructionTruck {
     return {position:this.position.toArray(),facing:this.facing,speed:this.speed,driving:this.driving,turn:this.turn,wheels:this.wheelAngle,
       fall:this.fall,jolt:this.jolt,pushX:this.pushX,pushZ:this.pushZ,pressure:this.pressure,removed:this.removed,
       clock:this.clock,impactKeep:this.impactKeep,rampPitch:this.rampPitch,rampRoll:this.rampRoll,
-      yawKick:this.yawKick,impactLean:this.impactLean,sweepTime:this.sweepTime};
+      yawKick:this.yawKick,impactLean:this.impactLean,sweepTime:this.sweepTime,orbitYaw:this.orbitYaw,orbitElevation:this.orbitElevation,orbitDistance:this.orbitDistance};
   }
   restoreState(s:TruckSnapshot) {
     this.position.fromArray(s.position);this.facing=s.facing;this.speed=s.speed;this.turn=s.turn;this.wheelAngle=s.wheels;
@@ -540,6 +535,9 @@ export class ConstructionTruck {
     this.driving=s.driving;this.operator.visible=this.driving;this.cameraReady=false;this.impactKeep=s.impactKeep;this.clock=s.clock;
     this.rampPitch=s.rampPitch;this.rampRoll=s.rampRoll;
     this.yawKick=s.yawKick??0;this.impactLean=s.impactLean??0;this.sweepTime=s.sweepTime??0;
+    this.orbitYaw=Number.isFinite(s.orbitYaw)?s.orbitYaw!:0;
+    this.orbitElevation=Number.isFinite(s.orbitElevation)?clamp(s.orbitElevation!,-1.24,1.37):.10;
+    this.orbitDistance=Number.isFinite(s.orbitDistance)?clamp(s.orbitDistance!,2.8,11):6.65;
     if(this.driving)this.diesel.start();
     this.pose();
   }

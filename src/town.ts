@@ -7,7 +7,9 @@ import { BreakableProps, type Setting } from './props';
 import type { PropKind } from './prop-models';
 import { furnishTown } from './interiors';
 import { buildSignalStation, labelAndSetStation } from './signal-station';
-import { buildJuniperRow, neighborhoodHorizon, labelAndSetJuniperRow, paintJuniperRow } from './juniper-row';
+import { buildJuniperRow, labelAndSetJuniperRow, paintJuniperRow } from './juniper-row';
+import { buildWestStreet, paintWestStreet } from './west-street';
+import { buildOutskirts } from './outskirts';
 
 type Hue = number;
 type Opening = [from: number, to: number, bottom: number, top: number];
@@ -110,6 +112,7 @@ export function buildTown(world: VoxelWorld, scene: THREE.Scene, legacyRestore=f
   pavement(4,7.5,23,9.0,'southeast-paving');
   buildWorksYard(world,ground);
   paintJuniperRow(ground);
+  paintWestStreet(ground);
   lettering('WORKS YARD',9.75,3.51,18.506,4.08,.44,'#efe2bb',[9.75,3.51,18.38]);
   const streetGeometry = new THREE.BufferGeometry();
   streetGeometry.setAttribute('position',new THREE.Float32BufferAttribute(groundVertices,3));
@@ -662,37 +665,7 @@ export function buildTown(world: VoxelWorld, scene: THREE.Scene, legacyRestore=f
   crane(-20,8.5,-29.5,-19.75,9,-29,0x706b58,'metal');
   crane(-20.25,8.5,-29.5,-19.75,8.75,-29,0x706b58,'metal');
 
-  // A distant ridgeline frames the bay. Simple stepped blocks keep its silhouette in the same visual language.
-  const skyline: { x:number; y:number; z:number; w:number; h:number; d:number; color:number }[]=[];
-  const silhouette=(x:number,y:number,z:number,w:number,h:number,d:number,color:number)=>skyline.push({x,y,z,w,h,d,color});
-  for(let i=0;i<92;i++) {
-    const x=-102+i*2.25;
-    const height=4+4.5*Math.sin(i*.13+.6)+2.3*Math.sin(i*.33)+noise(i,.2)*2.8;
-    silhouette(x,-1,-115,2.3,Math.max(3,height+5),6,0x839c8a);
-    const near=2.9+2.1*Math.sin(i*.17)+noise(i,4)*2;
-    silhouette(x,-1,-100,2.29,near,5.2,0x738e76);
-    if(i%3===0) {
-      const h=1.9+noise(i,8)*2.65,z=-98-noise(i,6)*4;
-      silhouette(x,0,z,.55,h,1,0x6e826b);
-      silhouette(x-1.25,h*.3,z-.5,3,h*.35,2.1,0x789078);
-      silhouette(x-.65,h*.65,z,1.8,h*.25,1.5,0x789078);
-    }
-  }
-  // Low warehouses at the edges close the town into a believable small waterfront district.
-  for(let i=0;i<5;i++) {
-    const x=-42+i*7.5, h=2.75+noise(i,33)*2.5;
-    if(x>-15) continue;
-    silhouette(x,-.1,-99,6.5,h,7,[0xa39d84,0x9b8f75,0x9aa393][i%3]);
-    silhouette(x-.3,h-.15,-99.3,7.1,.5,7.6,0x777e71);
-  }
-  neighborhoodHorizon(silhouette);
-  const backdrop = new THREE.InstancedMesh(new THREE.BoxGeometry(),new THREE.MeshLambertMaterial(),skyline.length);
-  const transform=new THREE.Object3D();
-  skyline.forEach((s,i)=>{
-    transform.position.set(s.x+s.w/2,s.y+s.h/2,s.z+s.d/2); transform.scale.set(s.w,s.h,s.d); transform.updateMatrix();
-    backdrop.setMatrixAt(i,transform.matrix); backdrop.setColorAt(i,new THREE.Color(s.color));
-  });
-  decoration.add(backdrop);
+  decoration.add(buildOutskirts());
 
   const bell = new THREE.Vector3(-7.5,1.25,-5.65);
   const bellObj=new THREE.Group();
@@ -731,6 +704,7 @@ export function buildTown(world: VoxelWorld, scene: THREE.Scene, legacyRestore=f
   place(-6.39,.25,-25.61,.23,'green-book');
   buildJuniperRow(world);
   labelAndSetJuniperRow(lettering,place);
+  buildWestStreet(world);
   const props=new BreakableProps(world,scene,settings);
   return {
     bell,
@@ -738,6 +712,7 @@ export function buildTown(world: VoxelWorld, scene: THREE.Scene, legacyRestore=f
     props,
     restoreDistrict,
     restoreJuniperRow:()=>buildJuniperRow(world,true),
+    restoreWestStreet:()=>buildWestStreet(world,true),
     getBellState:()=>({y:bell.y,speed:bellSpeed}),
     setBellState(state:{y:number;speed:number}) {
       bell.y=state.y;bellSpeed=state.speed;bellObj.position.copy(bell);

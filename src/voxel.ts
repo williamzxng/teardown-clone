@@ -28,6 +28,21 @@ const faces: Face[] = [
   { normal: [0,0,-1], corners: [[0,0,0],[0,1,0],[1,1,0],[1,0,0]], step: -Z_STEP, shade: 0.95, tangents: [0,1] },
 ];
 const AXIS_STEPS = [1, Y_STEP, Z_STEP];
+const paddedSize = CHUNK + 2;
+const localSteps = [1, paddedSize * paddedSize, paddedSize];
+// Undefined entries are empty cells inside the chunk. Null boundary entries
+// are resolved on first use, so sparse chunks never scan an empty volume.
+const emptyHalo=Array.from({length:paddedSize**3},(_,i)=>{
+  const x=i%paddedSize,y=Math.floor(i/localSteps[1]),z=Math.floor(i/paddedSize)%paddedSize;
+  return x===0||x===paddedSize-1||y===0||y===paddedSize-1||z===0||z===paddedSize-1?null:undefined;
+});
+const chunkFaces = faces.map(face => {
+  const axis = face.normal.findIndex(n => n !== 0);
+  const [a,b] = face.tangents;
+  return { ...face, axis, forward: localSteps[axis] * face.normal[axis],
+    sampleA: face.corners.map(c => (c[a] ? 1 : -1) * localSteps[a]),
+    sampleB: face.corners.map(c => (c[b] ? 1 : -1) * localSteps[b]) };
+});
 const toughness: Record<MaterialKind,number> = { brick: .73, wood: .44, glass: .18, metal: .94, plaster: .45, stone: .88, foliage: .26, ceramic: .14, paper: .09 };
 
 interface PaintOrigin { source:number; turn:number }
@@ -48,6 +63,12 @@ interface FallingPiece {
   velocity: THREE.Vector3;
   spin: THREE.Vector3;
   probes: THREE.Vector3[];
+  preserveMesh?: boolean;
+}
+interface TreePose {
+  bounds:THREE.Box3;
+  toCells:THREE.Matrix4;
+  grounded:boolean;
 }
 interface Fragment {
   slot: number;
@@ -76,6 +97,8 @@ interface RubbleSnapshot { next: number; slots: FragmentSnapshot[]; }
 interface SectionSnapshot {
   cells: CellSnapshot; origin: Triple; position: Triple; rotation: Triple;
   velocity: Triple; spin: Triple; probes: Triple[];
+  resting?: boolean;
+  preserveMesh?: boolean;
 }
 interface FractureImpulse { center: Triple; velocity: Triple; radius: number; }
 export interface WorldCheckpoint {
@@ -263,6 +286,12 @@ class RubbleField {
     const radius=Math.max(.045,p.size.z*.5);
     p.spin.x+=(v.z/radius-p.spin.x)*weight;p.spin.z+=(-v.x/radius-p.spin.z)*weight;
     return 1;
+  }
+
+  wakeInBounds(bounds:THREE.Box3){
+    for(const f of this.slots){
+      if(f.bin!==null&&bounds.distanceToPoint(f.position)<SIZE+f.size.length())this.wake(f);
+    }
   }
 
   supportRemoved(key: number) {
@@ -457,6 +486,23 @@ class RubbleField {
   }
 }
 
+function terrainMaterial(source:THREE.MeshLambertMaterial){
+  const material=source.clone();
+  material.customProgramCacheKey=()=>'voxel-terrain-color-1';
+  // Reproduce the original cell tint on merged coplanar quads. Move the sample
+  // inside the face so its fixed coordinate resolves to the owning voxel.
+  material.onBeforeCompile=shader=>{
+    shader.vertexShader='varying vec3 gridSample;\n'+shader.vertexShader.replace('#include <begin_vertex>',
+      '#include <begin_vertex>\ngridSample = position * 4.0 - normal * 0.03125;');
+    shader.fragmentShader='varying vec3 gridSample;\n'+shader.fragmentShader.replace('#include <color_fragment>',`
+      #include <color_fragment>
+      uvec3 cell = uvec3(ivec3(floor(gridSample))) + uvec3(31u,37u,41u);
+      uint hash = (cell.x * 73856093u) ^ (cell.y * 19349663u) ^ (cell.z * 83492791u);
+      diffuseColor.rgb *= 1.0 + (float((hash >> 8u) & 31u) / 31.0 - 0.5) * 0.078;`);
+  };
+  return material;
+}
+
 export class VoxelWorld {
   private paintGroups=new Map<number,string>();
   private movedPaint=new Map<number,{key:number;group:string;turn:number}>();
@@ -473,9 +519,11 @@ export class VoxelWorld {
     const turn=cubeTurns[moved?.turn??0];
     if(this.cells.get(key)?.group===group)return {center,turn,carrier:null};
     for(const p of this.falling)if(p.cells.get(key)?.group===group)return {center:center.sub(p.origin),turn,carrier:p.mesh};
+    for(const p of this.restingTrees.keys())if(p.cells.get(key)?.group===group)return {center:center.sub(p.origin),turn,carrier:p.mesh};
     return null;
   }
   geometryRevision=0;
+  get hasPendingGeometry(){return this.dirty.size>0;}
   waterFlow?:FlowSampler;
   hasWaterFlow?:()=>boolean;
   props?: {
@@ -489,11 +537,15 @@ export class VoxelWorld {
   private readonly foundations = new Map<string, number>();
   private readonly supportSeeds = new Map<string, Set<number>>();
   private readonly falling: FallingPiece[] = [];
+  private readonly restingTrees=new Map<FallingPiece,TreePose>();
+  private readonly treePoint=new THREE.Vector3();
+  private treeSupportsChanged=false;
   private readonly impulses: FractureImpulse[]=[];
   private readonly materials = [
     new THREE.MeshLambertMaterial({ vertexColors: true }),
     new THREE.MeshLambertMaterial({ vertexColors: true, transparent: true, opacity: .52, depthWrite: false }),
   ];
+  private readonly terrainMaterials=this.materials.map(terrainMaterial);
   private readonly fragments: RubbleField;
   private readonly temp = new THREE.Vector3();
   private rubbleGroup = 0;
@@ -554,11 +606,33 @@ export class VoxelWorld {
     return counts;
   }
 
-  solidAt(x: number, y: number, z: number): boolean {
-    return this.cells.has(pack(Math.floor(x / SIZE), Math.floor(y / SIZE), Math.floor(z / SIZE)));
+  solidAt(x: number, y: number, z: number, ignoreTree?:FallingPiece): boolean {
+    if(this.cells.has(pack(Math.floor(x / SIZE), Math.floor(y / SIZE), Math.floor(z / SIZE))))return true;
+    if(!this.restingTrees.size)return false;
+    for(const [tree,pose] of this.restingTrees){
+      const p=this.treePoint.set(x,y,z);
+      if(tree===ignoreTree||!pose.bounds.containsPoint(p))continue;
+      p.applyMatrix4(pose.toCells);
+      if(tree.cells.has(pack(Math.floor(p.x/SIZE),Math.floor(p.y/SIZE),Math.floor(p.z/SIZE))))return true;
+    }
+    return false;
   }
   raycast(origin: THREE.Vector3, direction: THREE.Vector3, max: number): RayHit | null {
-    const voxel=this.voxelRay(origin,direction,max);
+    let voxel=this.voxelRay(origin,direction,max);
+    if(this.restingTrees.size && direction.lengthSq()>0 && max>=0){
+      const ray=new THREE.Ray(origin,direction.clone().normalize());
+      for(const [tree,pose] of this.restingTrees){
+        if(!ray.intersectsBox(pose.bounds))continue;
+        const localOrigin=origin.clone().applyMatrix4(pose.toCells);
+        const localDir=direction.clone().transformDirection(pose.toCells);
+        const reach=voxel?origin.distanceTo(voxel.point):max;
+        const hit=this.voxelRay(localOrigin,localDir,reach,tree.cells);
+        if(!hit)continue;
+        hit.point.sub(tree.origin).applyMatrix4(tree.mesh.matrixWorld);
+        hit.normal.transformDirection(tree.mesh.matrixWorld);
+        voxel=hit;
+      }
+    }
     if(!this.props || direction.lengthSq()===0 || max<0)return voxel;
     const reach=voxel?Math.min(max,origin.distanceTo(voxel.point)):max;
     const unit=Math.abs(direction.lengthSq()-1)<1e-8?direction:direction.clone().normalize();
@@ -566,7 +640,7 @@ export class VoxelWorld {
     return prop && origin.distanceToSquared(prop.point)<=(reach+.00001)**2 ? prop : voxel;
   }
 
-  private voxelRay(origin: THREE.Vector3, direction: THREE.Vector3, max: number): RayHit | null {
+  private voxelRay(origin: THREE.Vector3, direction: THREE.Vector3, max: number, cells=this.cells): RayHit | null {
     const length = direction.length();
     if (!length || max < 0) return null;
     const dx = direction.x / length, dy = direction.y / length, dz = direction.z / length;
@@ -580,7 +654,7 @@ export class VoxelWorld {
     let nz = dz === 0 ? Infinity : ((z + (sz > 0 ? 1 : 0)) * SIZE - origin.z) / dz;
     let distance = 0, hitX = 0, hitY = 1, hitZ = 0;
     while (distance <= max) {
-      const cell = this.cells.get(pack(x, y, z));
+      const cell = cells.get(pack(x, y, z));
       if (cell) return {
         point: new THREE.Vector3(origin.x + dx * distance, origin.y + dy * distance, origin.z + dz * distance),
         normal: new THREE.Vector3(hitX, hitY, hitZ), material: cell.material,
@@ -636,6 +710,84 @@ export class VoxelWorld {
     return geometry;
   }
 
+  private terrainGeometry(chunkId:number,keys:Set<number>):THREE.BufferGeometry {
+    const ox=xOf(chunkId)*CHUNK,oy=yOf(chunkId)*CHUNK,oz=zOf(chunkId)*CHUNK;
+    // A one-cell halo supplies the diagonal occupancy samples for corner shading.
+    // Repeated neighbourhood reads stay in this small contiguous array.
+    const halo:(Surface|null|undefined)[]=emptyHalo.slice(),base=pack(ox-1,oy-1,oz-1);
+    const sample=(i:number)=>{
+      if(halo[i]!==null)return halo[i];
+      const x=i%paddedSize,y=Math.floor(i/localSteps[1]),z=Math.floor(i/paddedSize)%paddedSize;
+      return halo[i]=this.cells.get(base+x+y*Y_STEP+z*Z_STEP);
+    };
+    for(const key of keys){
+      const local=(xOf(key)-ox+1)+(yOf(key)-oy+1)*localSteps[1]+(zOf(key)-oz+1)*localSteps[2];
+      halo[local]=this.cells.get(key);
+    }
+    const positions:number[]=[],colors:number[]=[],normals:number[]=[],opaque:number[]=[],glass:number[]=[];
+    const mask=new Uint32Array(6*CHUNK**3),palette:Surface[]=[],ids=new Map<Surface,number>();
+    const usedRows=new Uint16Array(6*CHUNK);
+    const coords:Triple=[0,0,0],extent:Triple=[1,1,1],ao=[0,0,0,0];
+    const emit=(face:Face,surface:Surface)=>{
+      const first=positions.length/3;
+      for(let i=0;i<4;i++){
+        const corner=face.corners[i],shade=face.shade*(1-.078*ao[i]);
+        positions.push((ox+coords[0]+corner[0]*extent[0])*SIZE,(oy+coords[1]+corner[1]*extent[1])*SIZE,(oz+coords[2]+corner[2]*extent[2])*SIZE);
+        normals.push(face.normal[0]*127,face.normal[1]*127,face.normal[2]*127);
+        colors.push(surface.color.r*shade,surface.color.g*shade,surface.color.b*shade);
+      }
+      const indices=surface.material==='glass'?glass:opaque;
+      indices.push(first,first+1,first+2,first,first+2,first+3);
+    };
+    for(const key of keys){
+      coords[0]=xOf(key)-ox;coords[1]=yOf(key)-oy;coords[2]=zOf(key)-oz;
+      const local=coords[0]+1+(coords[1]+1)*localSteps[1]+(coords[2]+1)*localSteps[2];
+      const surface=halo[local]!,isGlass=surface.material==='glass';
+      for(let n=0;n<chunkFaces.length;n++){
+        const face=chunkFaces[n],beyond=local+face.forward,neighbor=sample(beyond);
+        if(neighbor&&(isGlass||neighbor.material!=='glass'))continue;
+        for(let i=0;i<4;i++){
+          const a=face.sampleA[i],b=face.sampleB[i],sides=Number(!!sample(beyond+a))+Number(!!sample(beyond+b));
+          ao[i]=sides===2?3:sides+Number(!!sample(beyond+a+b));
+        }
+        // Keep nonuniform corner shading and the original transparent-face order.
+        if(isGlass||ao[0]!==ao[1]||ao[0]!==ao[2]||ao[0]!==ao[3]){emit(face,surface);continue;}
+        let id=ids.get(surface);
+        if(id===undefined){id=palette.push(surface);ids.set(surface,id);}
+        const [u,v]=face.tangents;
+        usedRows[n*CHUNK+coords[face.axis]]|=1<<coords[v];
+        mask[((n*CHUNK+coords[face.axis])*CHUNK+coords[v])*CHUNK+coords[u]]=id*4+ao[0];
+      }
+    }
+    for(let n=0;n<chunkFaces.length;n++){
+      const face=chunkFaces[n],[u,v]=face.tangents;
+      extent.fill(1);
+      for(let d=0;d<CHUNK;d++)for(let bits=usedRows[n*CHUNK+d];bits;bits&=bits-1){
+        const row=31-Math.clz32(bits&-bits);
+        for(let col=0;col<CHUNK;col++){
+          const start=((n*CHUNK+d)*CHUNK+row)*CHUNK+col,value=mask[start];if(!value)continue;
+          let width=1,height=1;
+          while(col+width<CHUNK&&mask[start+width]===value)width++;
+          rows:while(row+height<CHUNK){
+            for(let i=0;i<width;i++)if(mask[start+height*CHUNK+i]!==value)break rows;
+            height++;
+          }
+          for(let j=0;j<height;j++)mask.fill(0,start+j*CHUNK,start+j*CHUNK+width);
+          coords[face.axis]=d;coords[u]=col;coords[v]=row;extent[u]=width;extent[v]=height;
+          ao.fill(value&3);emit(face,palette[(value>>>2)-1]);col+=width-1;
+        }
+      }
+    }
+    const geometry=new THREE.BufferGeometry();
+    geometry.setAttribute('position',new THREE.Float32BufferAttribute(positions,3));
+    geometry.setAttribute('normal',new THREE.Int8BufferAttribute(normals,3,true));
+    geometry.setAttribute('color',new THREE.Float32BufferAttribute(colors,3));
+    geometry.setIndex(opaque.concat(glass));
+    if(opaque.length)geometry.addGroup(0,opaque.length,0);
+    if(glass.length)geometry.addGroup(opaque.length,glass.length,1);
+    geometry.computeBoundingSphere();return geometry;
+  }
+
   flush(): void {
     if(!this.dirty.size)return;
     this.geometryRevision++;
@@ -648,10 +800,10 @@ export class VoxelWorld {
         this.chunks.delete(key);
         continue;
       }
-      const geometry = this.meshGeometry(chunk.cells, this.cells);
+      const geometry = this.terrainGeometry(key,chunk.cells);
       if (chunk.mesh) chunk.mesh.geometry = geometry;
       else {
-        chunk.mesh = new THREE.Mesh(geometry, this.materials);
+        chunk.mesh = new THREE.Mesh(geometry, this.terrainMaterials);
         chunk.mesh.userData.terrainShadow=true;
         chunk.mesh.castShadow = chunk.mesh.receiveShadow = true;
         chunk.mesh.name = 'Destructible town';
@@ -731,6 +883,7 @@ export class VoxelWorld {
         extra+=pieces;
       }
     }
+    removed+=this.damageTrees(center,radius,strength,impact);
     return removed+(this.props?.damage(center,radius,strength,impact)??0);
   }
 
@@ -774,16 +927,7 @@ export class VoxelWorld {
     mesh.castShadow = mesh.receiveShadow = true;
     mesh.position.copy(origin); mesh.name = 'Detached voxel section';
     this.scene.add(mesh);
-    // Pick actual surface points so partially destroyed, irregular roofs don't rest on invisible corners.
-    const probes: THREE.Vector3[] = [];
-    for (const direction of [[0,-1,0],[1,-1,1],[1,-1,-1],[-1,-1,1],[-1,-1,-1],[1,0,0],[-1,0,0],[0,0,1],[0,0,-1]]) {
-      let best = -Infinity, bestK = 0;
-      for (const k of keys) {
-        const s = xOf(k)*direction[0] + yOf(k)*direction[1] + zOf(k)*direction[2];
-        if (s > best) { best = s; bestK = k; }
-      }
-      probes.push(new THREE.Vector3((xOf(bestK)+.5)*SIZE, (yOf(bestK)+.5)*SIZE, (zOf(bestK)+.5)*SIZE).sub(origin));
-    }
+    const probes=this.sectionProbes(keys,origin);
     const extent=max.clone().sub(min), lever=Math.max(.45,extent.length());
     const velocity = new THREE.Vector3(rand(-.35,.35),-.25,rand(-.35,.35));
     const spin = new THREE.Vector3(rand(-1,1),rand(-.25,.25),rand(-1,1)).multiplyScalar(Math.min(1.3,.25+extent.y/lever));
@@ -799,7 +943,104 @@ export class VoxelWorld {
     this.falling.push({mesh, cells:cluster, origin, velocity, spin, probes});
   }
 
+  private sectionProbes(keys:ReadonlySet<number>,origin:THREE.Vector3){
+    // Pick actual surface points so partially destroyed, irregular roofs don't rest on invisible corners.
+    const probes: THREE.Vector3[] = [];
+    for (const direction of [[0,-1,0],[1,-1,1],[1,-1,-1],[-1,-1,1],[-1,-1,-1],[1,0,0],[-1,0,0],[0,0,1],[0,0,-1]]) {
+      let best = -Infinity, bestK = 0;
+      for (const k of keys) {
+        const s = xOf(k)*direction[0] + yOf(k)*direction[1] + zOf(k)*direction[2];
+        if (s > best) { best = s; bestK = k; }
+      }
+      probes.push(new THREE.Vector3((xOf(bestK)+.5)*SIZE, (yOf(bestK)+.5)*SIZE, (zOf(bestK)+.5)*SIZE).sub(origin));
+    }
+    return probes;
+  }
+
+  private isTree(piece:FallingPiece){
+    if(piece.preserveMesh)return true;
+    let leaves=false;
+    for(const s of piece.cells.values()){
+      if(s.group.startsWith('tree-'))return true;
+      if(s.material==='foliage')leaves=true;
+      else if(s.material!=='wood')return false;
+    }
+    return leaves;
+  }
+
+  private restTree(tree:FallingPiece,landing=false){
+    tree.preserveMesh=true;
+    tree.velocity.set(0,0,0);tree.spin.set(0,0,0);
+    const mesh=tree.mesh;
+    mesh.updateMatrixWorld(true);
+    mesh.geometry.computeBoundingBox();
+    const bounds=mesh.geometry.boundingBox!.clone().applyMatrix4(mesh.matrixWorld);
+    let lowest=bounds.min.y;
+    if(lowest<.002){
+      // A rotated bounding box may extend below a crown whose actual leaves clear the ground.
+      const vertex=mesh.geometry.getAttribute('position'),m=mesh.matrixWorld.elements;
+      lowest=Infinity;
+      for(let i=0;i<vertex.count;i++)lowest=Math.min(lowest,m[1]*vertex.getX(i)+m[5]*vertex.getY(i)+m[9]*vertex.getZ(i)+m[13]);
+      if(landing&&lowest<0){
+        mesh.position.y-=lowest;bounds.min.y-=lowest;bounds.max.y-=lowest;
+        mesh.updateMatrixWorld(true);
+      }
+    }
+    const inverse=mesh.matrixWorld.clone().invert();
+    const toCells=new THREE.Matrix4().makeTranslation(tree.origin.x,tree.origin.y,tree.origin.z).multiply(inverse);
+    this.restingTrees.set(tree,{toCells,bounds,grounded:lowest<=.002});
+  }
+
+  private damageTrees(center:THREE.Vector3,radius:number,strength:number,impact?:Impact){
+    if(!this.restingTrees.size)return 0;
+    let removed=0,emitted=0;
+    const local=new THREE.Vector3(),point=new THREE.Vector3(),normal=new THREE.Vector3();
+    for(const [tree,pose] of this.restingTrees){
+      if(pose.bounds.distanceToPoint(center)>radius+SIZE)continue;
+      local.copy(center).applyMatrix4(pose.toCells);
+      let cut=false;
+      for(const [k,s] of tree.cells){
+        point.set((xOf(k)+.5)*SIZE,(yOf(k)+.5)*SIZE,(zOf(k)+.5)*SIZE);
+        const reach=radius*(1-Math.max(0,1-strength)*toughness[s.material]);
+        if(point.distanceToSquared(local)>reach*reach)continue;
+        tree.cells.delete(k);removed++;cut=true;
+        point.sub(tree.origin).applyMatrix4(tree.mesh.matrixWorld);
+        if(emitted<36 && (emitted===0||Math.random()<.28)){
+          this.fragments.spawn(point.clone(),s,center,radius>=1&&!impact,normal.copy(point).sub(center).normalize(),impact);
+          emitted++;
+        }
+      }
+      if(!cut)continue;
+      this.restingTrees.delete(tree);this.treeSupportsChanged=true;
+      this.fragments.wakeInBounds(pose.bounds);
+      tree.mesh.removeFromParent();tree.mesh.geometry.dispose();
+      const remaining=new Set(tree.cells.keys());
+      while(remaining.size){
+        const first=remaining.values().next().value!;
+        const keys=new Set([first]);remaining.delete(first);
+        for(const k of keys)for(const offset of NEIGHBORS)if(remaining.delete(k+offset))keys.add(k+offset);
+        const cells=new Map<number,Surface>(),origin=new THREE.Vector3();
+        for(const k of keys){
+          cells.set(k,tree.cells.get(k)!);
+          origin.add(point.set((xOf(k)+.5)*SIZE,(yOf(k)+.5)*SIZE,(zOf(k)+.5)*SIZE));
+        }
+        origin.multiplyScalar(1/keys.size);
+        const mesh=new THREE.Mesh(this.meshGeometry(keys,cells,origin),this.materials);
+        mesh.position.copy(origin).sub(tree.origin).applyMatrix4(tree.mesh.matrixWorld);
+        mesh.quaternion.copy(tree.mesh.quaternion);mesh.castShadow=mesh.receiveShadow=true;mesh.name=tree.mesh.name;
+        this.scene.add(mesh);
+        this.falling.push({mesh,cells,origin,preserveMesh:true,velocity:new THREE.Vector3(),spin:new THREE.Vector3(),probes:this.sectionProbes(keys,origin)});
+      }
+      this.geometryRevision++;
+    }
+    return removed;
+  }
+
   private settle(piece: FallingPiece,contact:THREE.Vector3) {
+    if(this.isTree(piece)){
+      this.restTree(piece,true);
+      return;
+    }
     const group = `rubble-${++this.rubbleGroup}`;
     const reused = new Map<Surface, Surface>();
     let minY = Infinity;
@@ -839,6 +1080,18 @@ export class VoxelWorld {
   update(dt: number): void {
     if (this.supportSeeds.size) this.checkSupports();
     this.impulses.length=0;
+    if(this.restingTrees.size && (this.dirty.size||this.treeSupportsChanged)){
+      for(const [tree,pose] of this.restingTrees){
+        if(pose.grounded)continue;
+        const supported=tree.probes.some(probe=>{
+          const p=this.temp.copy(probe).applyMatrix4(tree.mesh.matrixWorld);
+          return p.y<=SIZE*.5+.01||this.solidAt(p.x,p.y-.13,p.z,tree);
+        });
+        if(supported)continue;
+        this.restingTrees.delete(tree);this.fragments.wakeInBounds(pose.bounds);this.falling.push(tree);
+      }
+    }
+    this.treeSupportsChanged=false;
     for (let i = this.falling.length-1; i >= 0; i--) {
       const piece = this.falling[i], mesh = piece.mesh;
       piece.velocity.y -= 14 * dt;
@@ -873,7 +1126,8 @@ export class VoxelWorld {
       return { keys, surfaces };
     };
     const cells = encode(this.cells);
-    const falling = this.falling.map(p => ({
+    const falling = [...this.falling,...this.restingTrees.keys()].map(p => ({
+      ...(this.restingTrees.has(p)?{resting:true}:{}),...(p.preserveMesh?{preserveMesh:true}:{}),
       cells: encode(p.cells), origin: xyz(p.origin), position: xyz(p.mesh.position), rotation: xyz(p.mesh.rotation),
       velocity: xyz(p.velocity), spin: xyz(p.spin), probes: p.probes.map(xyz),
     }));
@@ -913,7 +1167,7 @@ export class VoxelWorld {
     };
     const cells=decode(saved.cells);
     const sections=saved.falling.map(p => {
-      if (!p || ![p.origin,p.position,p.rotation,p.velocity,p.spin].every(triple) || !Array.isArray(p.probes) ||
+      if (!p || (p.preserveMesh!==undefined&&typeof p.preserveMesh!=='boolean') || (p.resting!==undefined&&typeof p.resting!=='boolean') || ![p.origin,p.position,p.rotation,p.velocity,p.spin].every(triple) || !Array.isArray(p.probes) ||
           p.probes.length > 32 || !p.probes.every(triple)) invalid();
       return { snapshot:p, cells:decode(p.cells) };
     });
@@ -929,7 +1183,8 @@ export class VoxelWorld {
       (f.afloat!==undefined&&typeof f.afloat!=='boolean'))invalid();
 
     for(const chunk of this.chunks.values())if(chunk.mesh){chunk.mesh.removeFromParent();chunk.mesh.geometry.dispose();}
-    for(const p of this.falling){p.mesh.removeFromParent();p.mesh.geometry.dispose();}
+    for(const p of [...this.falling,...this.restingTrees.keys()]){p.mesh.removeFromParent();p.mesh.geometry.dispose();}
+    this.restingTrees.clear();
     this.chunks.clear();this.cells.clear();this.dirty.clear();this.surfaces.clear();this.falling.length=0;
     this.foundations.clear();this.supportSeeds.clear();this.rubbleGroup=saved.rubbleGroup;
     this.movedPaint.clear();
@@ -949,7 +1204,9 @@ export class VoxelWorld {
       mesh.name='Detached voxel section';mesh.castShadow=mesh.receiveShadow=true;
       mesh.position.set(...p.position);mesh.rotation.set(...p.rotation);
       this.scene.add(mesh);
-      this.falling.push({mesh,cells:cluster,origin,velocity:new THREE.Vector3(...p.velocity),spin:new THREE.Vector3(...p.spin),probes:p.probes.map(v=>new THREE.Vector3(...v))});
+      const piece={mesh,cells:cluster,origin,preserveMesh:p.preserveMesh,velocity:new THREE.Vector3(...p.velocity),spin:new THREE.Vector3(...p.spin),probes:p.probes.map(v=>new THREE.Vector3(...v))};
+      if(p.resting)this.restTree(piece);
+      else this.falling.push(piece);
     }
     this.fragments.restoreCheckpoint(rubble);
     this.flush();
@@ -960,9 +1217,11 @@ export class VoxelWorld {
       if (!chunk.mesh) continue;
       this.scene.remove(chunk.mesh); chunk.mesh.geometry.dispose();
     }
-    for (const piece of this.falling) { this.scene.remove(piece.mesh); piece.mesh.geometry.dispose(); }
+    for (const piece of [...this.falling,...this.restingTrees.keys()]) { this.scene.remove(piece.mesh); piece.mesh.geometry.dispose(); }
+    this.restingTrees.clear();
     this.fragments.dispose();
     this.materials.forEach(m => m.dispose());
+    this.terrainMaterials.forEach(m => m.dispose());
     this.cells.clear(); this.chunks.clear(); this.dirty.clear(); this.surfaces.clear(); this.supportSeeds.clear(); this.foundations.clear();
     this.falling.length=0;
   }

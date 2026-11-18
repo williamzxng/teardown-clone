@@ -15,7 +15,7 @@ const canvas=el<HTMLCanvasElement>('world')
 type Mode='title'|'playing'|'paused'
 type Town=ReturnType<typeof buildTown>
 type GameCheckpoint={
-  version:1|2|3|4|5
+  version:1|2|3|4|5|6
   world:ReturnType<VoxelWorld['captureCheckpoint']>
   water:ReturnType<Town['water']['captureCheckpoint']>
   bell:ReturnType<Town['getBellState']>
@@ -91,7 +91,7 @@ function launch(){
   sky.renderOrder=-10
   scene.add(sky)
 
-  let mode:Mode='title',selected=0,approved=false,noticeTime=0,hasOpened=false,previousCharges=-1
+  let mode:Mode='title',selected=0,approved=false,noticeTime=0,previousCharges=-1
   let muted=false
   try{muted=localStorage.getItem('waiver-bay-muted')==='1'}catch{}
   let world:VoxelWorld,town:Town,belt:Toolbelt,player:Player,truck:ConstructionTruck
@@ -123,7 +123,6 @@ function launch(){
     belt.onExplosion=(point,radius)=>truck.reactToBlast(point,radius)
     belt.setMuted(muted||mode!=='playing')
     approved=false
-    hasOpened=false
     select(0)
     el('job-copy').textContent='Install a walk-up window.'
     previousCharges=-1
@@ -196,19 +195,20 @@ function launch(){
     el<HTMLButtonElement>('quick-load').disabled=!hasSave||checkpointBusy
   }
   function capture():GameCheckpoint{
-    return {version:5,world:world.captureCheckpoint(),water:town.water.captureCheckpoint(),bell:town.getBellState(),props:town.props.saveState(),
+    return {version:6,world:world.captureCheckpoint(),water:town.water.captureCheckpoint(),bell:town.getBellState(),props:town.props.saveState(),
       truck:truck.saveState(),player:player.saveState(),equipment:belt.saveState(),approved,selected}
   }
   function applyCheckpoint(data:GameCheckpoint){
     const seven=[ToolSlot.Sledgehammer,ToolSlot.Shotgun,ToolSlot.RPG,ToolSlot.TNT,ToolSlot.Sledgehammer,ToolSlot.Sledgehammer,ToolSlot.Sledgehammer]
     const five=[ToolSlot.Sledgehammer,ToolSlot.Sledgehammer,ToolSlot.Shotgun,ToolSlot.RPG,ToolSlot.TNT]
     const slot=data.version===1?seven[data.selected]:data.version<4?five[data.selected]:data.selected
-    if(![1,2,3,4,5].includes(data.version)||!Number.isInteger(slot)||!toolNames[slot])throw Error('Unknown checkpoint')
+    if(![1,2,3,4,5,6].includes(data.version)||!Number.isInteger(slot)||!toolNames[slot])throw Error('Unknown checkpoint')
     setUpTown(data.version<3)
     const retiredGroups=data.version===4?new Set(['north-ferry-hall','north-ferry-quay','north-ferry-vessel']):undefined
     world.restoreCheckpoint(data.world,retiredGroups)
     if(data.version<3)town.restoreDistrict()
-    if(data.version<5){town.restoreJuniperRow();world.flush()}
+    if(data.version<5)town.restoreJuniperRow()
+    if(data.version<6){town.restoreWestStreet();world.flush()}
     town.water.restoreCheckpoint(data.water)
     if(data.version===4){
       // The first 93 props belong to the original town. The final six were on the ferry.
@@ -232,7 +232,14 @@ function launch(){
     }
     truck.setMuted(muted)
     approved=data.approved
-    hasOpened=true
+    if(data.version<6){
+      const besideWestStreet=(p:THREE.Vector3)=>p.x< -34&&p.z> -56&&p.z<12
+      for(const [occupant,position] of [[truck,truck.position],[player,player.feet]] as const){
+        if((occupant===player&&truck.driving)||!besideWestStreet(position))continue
+        const streets=[position.z,3.5,-39,-18].map(z=>new THREE.Vector3(-33,.02,z))
+        occupant.moveToClearStreetIfBlocked(streets)
+      }
+    }
     previousCharges=-1
     el('job-copy').textContent=approved?'Window approved.':'Install a walk-up window.'
     redraw=true
@@ -292,8 +299,6 @@ function launch(){
     if(!isTouch && canvas.requestPointerLock){
       try{const pending=canvas.requestPointerLock();if(pending)pending.catch(()=>{})}catch{}
     }
-    if(!hasOpened)showNotice(isTouch?'Drag to look · Left stick to move':'WASD to move   ·   Click to use tool   ·   1–4 to switch',4)
-    hasOpened=true
   }
   function pauseGame(){
     if(mode!=='playing')return
@@ -377,9 +382,9 @@ function launch(){
     el('fullscreen').title=label
   })
   const controls=isTouch?[
-    ['Move','Left stick'],['Look','Drag the scene'],['Select tool','Tap equipment'],['Use tool / Throw TNT','Fire / Throw'],['Detonate TNT','Detonate'],['Jump','Jump'],['Ring service bell','Ring'],['Enter / Exit loader','Drive / Exit'],['Drive and steer','Left stick'],['Quick save / load','Pause menu']
+    ['Move','Left stick'],['Look / Orbit loader','Drag the scene'],['Select tool','Tap equipment'],['Use tool / Throw TNT','Fire / Throw'],['Detonate TNT','Detonate'],['Jump','Jump'],['Ring service bell','Ring'],['Enter / Exit loader','Drive / Exit'],['Drive and steer','Left stick'],['Quick save / load','Pause menu']
   ]:[
-    ['Move / Sprint','W A S D / Shift'],['Look','Mouse'],['Jump / Vehicle brake','Space'],['Select tool','1 – 4 / Wheel'],['Use tool / Throw TNT','Left click'],['Detonate TNT','Right click / F'],['Ring bell / Enter or exit loader','E'],['Drive / Steer','W S / A D'],['Quick save / Quick load','F5 / F9'],['Pause','Esc']
+    ['Move / Sprint','W A S D / Shift'],['Look / Orbit loader','Mouse'],['Zoom / Center loader camera','Wheel / C'],['Jump / Vehicle brake','Space'],['Select tool','1 – 4 / Wheel'],['Use tool / Throw TNT','Left click'],['Detonate TNT','Right click / F'],['Ring bell / Enter or exit loader','E'],['Drive / Steer','W S / A D'],['Quick save / Quick load','F5 / F9'],['Pause','Esc']
   ]
   el('keys').innerHTML=controls.map(([key,value])=>'<div><dt>'+key+'</dt><dd>'+value+'</dd></div>').join('')
   el('controls').addEventListener('click',()=>guide.showModal())
@@ -397,7 +402,7 @@ function launch(){
   })
   addEventListener('pointerup',e=>{if(e.button===0)fireHeld=false})
   document.addEventListener('mousemove',e=>{
-    if(mode==='playing'&&!truck.driving&&(document.pointerLockElement===canvas||e.target===canvas))player.look(e.movementX,e.movementY)
+    if(mode==='playing'&&(document.pointerLockElement===canvas||e.target===canvas))(truck.driving?truck:player).look(e.movementX,e.movementY)
   })
   let locked=false
   document.addEventListener('pointerlockchange',()=>{
@@ -414,6 +419,7 @@ function launch(){
     }
     if(e.code==='Escape'&&mode==='playing'){pauseGame();return}
     if(mode!=='playing')return
+    if(truck.driving&&e.code==='KeyC'){truck.centerCamera();return}
     if(['Space','Tab','ArrowUp','ArrowDown','ArrowLeft','ArrowRight'].includes(e.code))e.preventDefault()
     held.add(e.code)
     if(e.repeat)return
@@ -427,6 +433,10 @@ function launch(){
   canvas.addEventListener('wheel',e=>{
     if(mode!=='playing')return
     e.preventDefault()
+    if(truck.driving){
+      const pixels=e.deltaY*(e.deltaMode===1?16:e.deltaMode===2?innerHeight:1)
+      truck.zoomCamera(pixels);return
+    }
     select((selected+Math.sign(e.deltaY)+toolNames.length)%toolNames.length)
   },{passive:false})
   addEventListener('blur',pauseGame)
@@ -434,13 +444,14 @@ function launch(){
   addEventListener('resize',resize)
   let lookPointer:number|null=null,lookX=0,lookY=0
   canvas.addEventListener('pointerdown',e=>{
-    if(e.pointerType!=='touch'||mode!=='playing'||truck.driving)return
+    if(e.pointerType!=='touch'||mode!=='playing')return
     lookPointer=e.pointerId;lookX=e.clientX;lookY=e.clientY
     canvas.setPointerCapture(e.pointerId)
   })
   canvas.addEventListener('pointermove',e=>{
-    if(e.pointerId!==lookPointer||mode!=='playing'||truck.driving)return
-    player.look((e.clientX-lookX)*2.1,(e.clientY-lookY)*2.1)
+    if(e.pointerId!==lookPointer||mode!=='playing')return
+    const viewer=truck.driving?truck:player
+    viewer.look((e.clientX-lookX)*2.1,(e.clientY-lookY)*2.1)
     lookX=e.clientX;lookY=e.clientY
   })
   canvas.addEventListener('lostpointercapture',()=>{lookPointer=null})
@@ -516,7 +527,6 @@ function launch(){
       }
       if(atTruck)message=isTouch?'Wheel loader':'[ E ]   Drive wheel loader'
       else if(atBell)message=isTouch?'Ring the service bell':'[ E ]   Ring service bell'
-      else if(!truck.driving&&selected===ToolSlot.TNT&&!isTouch)message='Left click · Throw TNT    /    Right click · Detonate'
       const distance=truck.position.distanceTo(player.feet)
       if(!truck.driving&&!atTruck&&distance<30){
         projected.copy(truck.position);projected.y+=3.45

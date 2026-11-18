@@ -2,7 +2,6 @@ import {relativeBox, type RoomBox, type RoomLabel, type RoomPlace} from './inter
 import type {MaterialKind, VoxelWorld} from './voxel';
 
 type Ground=(x:number,z:number,ex:number,ez:number,color:number,height?:number)=>void;
-type Silhouette=(x:number,y:number,z:number,w:number,h:number,d:number,color:number)=>void;
 type Bay=[left:number,right:number,sill:number,head:number];
 const pine=0xb08a61, darkWood=0x775d48, iron=0x485b5b, ivory=0xe7d7b4, glass=0x8eb3b1;
 const moss=0x567a5c, teal=0x447e7a, ochre=0xc79a52, berry=0xac5847, marine=0x476a82;
@@ -215,7 +214,7 @@ function gardens(b:RoomBox) {
 }
 
 /** Old saves can contain rubble hauled into this district. Keep occupied cells and fill the remainder. */
-export function buildJuniperRow(world:VoxelWorld, keepExisting=false) {
+export function districtGroups(world:VoxelWorld,keepExisting:boolean) {
   const added=keepExisting?new Set<string>():null;
   const group=(id:string):RoomBox=>{
     const put:RoomBox=(a,b,c,d,e,f,color,material='wood')=>world.box(a,b,c,d,e,f,color,material,id);
@@ -233,6 +232,11 @@ export function buildJuniperRow(world:VoxelWorld, keepExisting=false) {
       }
     };
   };
+  return group;
+}
+
+export function buildJuniperRow(world:VoxelWorld,keepExisting=false){
+  const group=districtGroups(world,keepExisting);
   grocer(group('juniper-grocer'));laundry(group('juniper-laundry'));bakery(group('juniper-bakery'));
   for(const {x,z,sage} of cottages)cottage(group(sage?'juniper-cottage-sage':'juniper-cottage-coral'),x,z,sage);
   gardens(group('juniper-gardens'));
@@ -249,23 +253,4 @@ export function labelAndSetJuniperRow(label:RoomLabel,place:RoomPlace){
   place(cottages[0].x+2.97,1,cottages[0].z+.96,-.14,'red-book');
   place(cottages[1].x+5.64,.75,cottages[1].z+2.64,-.25,'blue-book');
   place(cottages[1].x+3,1.25,cottages[1].z+.99,.21,'loose-page');
-}
-
-export function neighborhoodHorizon(s:Silhouette){
-  // Back gardens give way to tree belts, rooftops and grassy uplands outside the playable streets.
-  for(let i=0;i<46;i++){
-    const x=-69+i*3.25,z=-77+noise(i,3)*2.25,h=1.75+noise(i,7)*3;
-    s(x,0,z,.50,h,1,0x74846a);s(x-.75,.5+h*.41,z-.50,2.15,h*.6,2.2,0x839574);
-    if(i%3===0){s(x-1,0,z+1.5,3.25,2.75,3.5,i%2?0xb6a993:0xaa9d8b);s(x-1.30,2.75,z+1.25,3.8,.40,4,0x808978);s(x-.80,3.15,z+1.60,2.8,.45,3.3,0x808978);}
-  }
-  for(let i=0;i<22;i++){
-    const z=-76+i*2.75,h=2+2*Math.sin(i*.33)+noise(i,8)*1.2;
-    s(-75,-.15,z,7,h,3.25,0x83937e);
-    if(i%4===0){s(-61,0,z,6,3,7,0xa99885);s(-61.25,3,z-.25,6.50,.45,7.50,0x7d8774);}
-  }
-  for(let i=0;i<18;i++){
-    const z=-78+i*3.25,h=2+2.25*noise(i,4);
-    s(61,0,z,6,h,3.5,0x84967b);s(58,h*.46,z+.50,4,h*.60,2.5,0x8fa082);
-    if(i%5===0){s(54,0,z,4.25,2.5,5.25,0xaf9d89);s(53.75,2.5,z-.25,4.75,.4,5.75,0x7d8878);}
-  }
 }

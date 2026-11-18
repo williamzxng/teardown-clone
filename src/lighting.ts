@@ -26,7 +26,11 @@ export class TownShadows {
     if(this.receivers.has(material))return;
     this.receivers.add(material);
     const depth=this.target.depthTexture;
-    material.onBeforeCompile=shader=>{
+    const prepare=material.onBeforeCompile.bind(material);
+    const originalKey=material.customProgramCacheKey();
+    material.customProgramCacheKey=()=>originalKey+'/moving-shadows';
+    material.onBeforeCompile=(shader,renderer)=>{
+      prepare(shader,renderer);
       if(!shader.fragmentShader.includes('#include <lights_fragment_begin>'))return;
       shader.uniforms.movingShadowDepth={value:depth};
       const anchor='getDirectionalLightInfo( directionalLight, directLight );';

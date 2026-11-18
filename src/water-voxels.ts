@@ -55,16 +55,28 @@ export type WaterNode={x:number;y:number;z:number;vx:number;vy:number;vz:number;
 
 // The water blocks form both the visible stream and a spatial index of its local velocity.
 export class VoxelJet extends WaterFaces {
-  private readonly lookup=new Map<number,number>();
-  private readonly grid=new Int16Array(2048*3);
-  private readonly flow=new Float32Array(2048*4);
+  private lookup=new Map<number,number>();
+  private lastLookup=new Map<number,number>();
+  private grid=new Int16Array(2048*3);
+  private lastGrid=new Int16Array(2048*3);
+  private flow=new Float32Array(2048*4);
+  private lastFlow=new Float32Array(2048*4);
+  private seen=new Float64Array(2048);
+  private lastSeen=new Float64Array(2048);
   private readonly tint=new THREE.Color(0x65a9ae);
   constructor(){
     super(2048*6,1);
     this.material.side=THREE.DoubleSide;
     this.name='Water escaping through tank breaches';
   }
-  begin(){this.lookup.clear();this.quads=0;}
+  resetHistory(){this.lookup.clear();this.lastLookup.clear();}
+  begin(){
+    [this.lookup,this.lastLookup]=[this.lastLookup,this.lookup];this.lookup.clear();
+    [this.grid,this.lastGrid]=[this.lastGrid,this.grid];
+    [this.flow,this.lastFlow]=[this.lastFlow,this.flow];
+    [this.seen,this.lastSeen]=[this.lastSeen,this.seen];
+    this.quads=0;
+  }
 
   addTrail(trail:WaterNode[],solid:(x:number,y:number,z:number)=>boolean){
     for(let i=0;i<trail.length;i++){
@@ -94,6 +106,21 @@ export class VoxelJet extends WaterFaces {
   }
 
   finish(time:number,solid:(x:number,y:number,z:number)=>boolean){
+    // Keep a cell on a live sheet's edge across a briefly missed raster sample.
+    // Detached water and obstructed cells disappear immediately.
+    const live=this.lookup.size;this.seen.fill(time,0,live);
+    if(live)for(const [k,previous] of this.lastLookup){
+      if(this.lookup.size>=2048)break;
+      if(this.lookup.has(k)||time-this.lastSeen[previous]>.105)continue;
+      let connected=false;
+      for(const offset of offsets){const neighbor=this.lookup.get(k+offset);if(neighbor!==undefined&&neighbor<live){connected=true;break;}}
+      if(!connected)continue;
+      const p=previous*3,x=this.lastGrid[p],y=this.lastGrid[p+1],z=this.lastGrid[p+2];
+      if(solid((x+.5)*STEP,(y+.5)*STEP,(z+.5)*STEP))continue;
+      const i=this.lookup.size;this.lookup.set(k,i);this.seen[i]=this.lastSeen[previous];
+      this.grid[i*3]=x;this.grid[i*3+1]=y;this.grid[i*3+2]=z;
+      for(let j=0;j<4;j++)this.flow[i*4+j]=this.lastFlow[previous*4+j];
+    }
     for(const [k,i] of this.lookup){
       const x=this.grid[i*3],y=this.grid[i*3+1],z=this.grid[i*3+2];
       const mottling=.92+.045*Math.sin(x*.81+y*1.32+z*.64+time*1.95);
@@ -118,7 +145,9 @@ export class VoxelJet extends WaterFaces {
 export class VoxelPool extends WaterFaces {
   count=0;
   private readonly tint=new THREE.Color(0x629c9d);
-  constructor(maxCells:number){super(maxCells*5,.85);this.name='Spreading surface water';}
+  constructor(maxCells:number){
+    super(maxCells*5,1);this.material.side=THREE.DoubleSide;this.name='Spreading surface water';
+  }
   begin(){this.quads=0;this.count=0;}
   addTile(x:number,z:number,extent:number,bed:number,top:number,neighbors:number[],shade:number){
     this.count++;
