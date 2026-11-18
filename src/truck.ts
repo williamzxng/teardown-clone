@@ -362,8 +362,7 @@ export class ConstructionTruck {
   setPaused(b:boolean){this.diesel.setPaused(b);}
   private groundAt(x:number,z:number,ceiling:number):number|null {
     if(this.world.solidAt(x,ceiling,z))return null;
-    for(let j=Math.floor(ceiling*4);j>=0;j--)if(this.world.solidAt(x,j*.25+.125,z))return (j+1)*.25;
-    return 0;
+    return this.world.surfaceBelow(x,z,ceiling);
   }
   private room(x:number,y:number,z:number,allowRoof=false) {
     for(const dx of [-.225,0,.225])for(const dz of [-.225,0,.225]){

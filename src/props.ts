@@ -1,7 +1,7 @@
 import * as THREE from 'three';
 import {makePropModels, type PropKind} from './prop-models';
 import type {ConstructionTruck} from './truck';
-import {VOXEL_SIZE, type Impact, type VoxelWorld} from './voxel';
+import type {Impact, VoxelWorld} from './voxel';
 
 export interface Setting {x:number; z:number; base:number; items:PropKind[]; yaw?:number}
 type Triple = [number,number,number];
@@ -120,12 +120,7 @@ export class BreakableProps {
     }
   }
   private restingHeight(b:Body,x:number,z:number,from:number,to:number){
-    // Check the crossed voxel layers, including narrow shelves and tables.
-    let floor=0;
-    for(let k=Math.floor(from/VOXEL_SIZE);k>=Math.max(0,Math.floor(to/VOXEL_SIZE));k--){
-      const top=(k+1)*VOXEL_SIZE;
-      if(top<=from+.002 && this.world.solidAt(x,top-.015,z)){floor=top;break;}
-    }
+    let floor=this.world.surfaceBelow(x,z,from+.002,to)??0;
     for(const other of this.bodies){
       if(other===b||other.broken||!other.asleep)continue;
       const h=this.models[other.kind].half,top=other.position.y+h.y-nestingDepth(other.kind,b.kind);

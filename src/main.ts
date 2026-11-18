@@ -289,6 +289,7 @@ function launch(){
   }
   function begin(){
     if(guide.open||mode==='playing')return
+    last=performance.now()
     clearInput()
     camera.fov=truck.driving?65:73
     camera.updateProjectionMatrix()
@@ -481,7 +482,7 @@ function launch(){
   let last=performance.now(),lastHint=''
   function frame(now:number){
     const elapsed=Math.max(0,(now-last)/1000)
-    const dt=Math.min(.065,elapsed)
+    const dt=Math.min(.195,elapsed)
     last=now
     if(mode==='playing'){
       if(elapsed<.35){
@@ -496,22 +497,29 @@ function launch(){
       }
       const side=Number(held.has('KeyD')||held.has('ArrowRight'))-Number(held.has('KeyA')||held.has('ArrowLeft'))+touchX
       const forward=Number(held.has('KeyW')||held.has('ArrowUp'))-Number(held.has('KeyS')||held.has('ArrowDown'))+touchForward
+      // Slow displays still advance rockets and water in real time. Bound each physics
+      // step for collision detection, and cap catch-up after a suspended or stalled tab.
+      const steps=Math.max(1,Math.ceil(dt/.065)),step=dt/steps
+      for(let i=0;i<steps;i++){
+        if(truck.driving){
+          truck.update(step,{steer:side,forward,brake:held.has('Space')||touchBraking},camera)
+        }else{
+          truck.update(step,noDriveInput,camera)
+          player.update(step,side,forward,jumpQueued,held.has('ShiftLeft')||held.has('ShiftRight'))
+        }
+        jumpQueued=false
+        if(fireHeld)belt.use()
+        belt.update(step,!truck.driving&&player.moving)
+        world.update(step)
+        if(Math.abs(truck.speed)>.65)town.props.hitByVehicle(truck)
+        town.update(step)
+      }
       if(truck.driving){
-        truck.update(dt,{steer:side,forward,brake:held.has('Space')||touchBraking},camera)
         const speed=Math.round(Math.abs(truck.speed)*3.6)
         if(speed!==previousSpeed){el('driver-speed').textContent=String(speed);previousSpeed=speed}
         const gear=truck.speed<-.1?'R':truck.speed>.1?'D':'N'
         if(el('gear').textContent!==gear)el('gear').textContent=gear
-      }else{
-        truck.update(dt,noDriveInput,camera)
-        player.update(dt,side,forward,jumpQueued,held.has('ShiftLeft')||held.has('ShiftRight'))
       }
-      jumpQueued=false
-      if(fireHeld)belt.use()
-      belt.update(dt,!truck.driving&&player.moving)
-      world.update(dt)
-      if(Math.abs(truck.speed)>.65)town.props.hitByVehicle(truck)
-      town.update(dt)
       if(previousCharges!==belt.charges){
         markEquipped(selected,belt.charges)
         touchDetonate.hidden=belt.charges===0

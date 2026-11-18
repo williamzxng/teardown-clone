@@ -55,7 +55,7 @@ export class PaintedSign {
         const n=i*4;
         index.array[count++]=n;index.array[count++]=n+1;index.array[count++]=n+2;
         index.array[count++]=n;index.array[count++]=n+2;index.array[count++]=n+3;
-        if(tile.pose.carrier)this.moving=true;
+        if(tile.pose.moving)this.moving=true;
       });
       index.needsUpdate=true;
       this.mesh.geometry.setDrawRange(0,count);

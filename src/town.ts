@@ -731,7 +731,8 @@ export function buildTown(world: VoxelWorld, scene: THREE.Scene, legacyRestore=f
       if(bell.y>0 && !world.solidAt(bell.x,bell.y-.025,bell.z)) {
         bellSpeed+=9.8*dt;
         const next=Math.max(0,bell.y-bellSpeed*dt);
-        if(world.solidAt(bell.x,next-.025,bell.z)) {bell.y=Math.ceil(next*4)/4;bellSpeed=0;}
+        const landing=world.surfaceBelow(bell.x,bell.z,bell.y+.001,next);
+        if(landing!==null){bell.y=landing;bellSpeed=0;}
         else bell.y=next;
         bellObj.position.copy(bell);
       } else bellSpeed=0;

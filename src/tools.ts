@@ -312,6 +312,8 @@ interface EquipmentCheckpoint {
   thrown: {kind: string; position: number[]; rotation: number[]; velocity: number[]; age: number; spin: number; resting: boolean}[];
 }
 const rocketBlastRadius = 3.45;
+const rocketSpeed = 32;
+const rocketLifetime = 5;
 const tntBlastRadius = 4.2;
 const surfaces: Record<string, {colors: number[]; shape: THREE.Vector3; scatter: number; dustEvery: number; sound?: SoundName}> = {
   brick: {colors:[0xbf7f59,0xb96f4f,0xc99d81],shape:cube,scatter:2.7,dustEvery:2},
@@ -654,10 +656,11 @@ export class Toolbelt {
 
     for (let i = this.rockets.length - 1; i >= 0; i--) {
       const r = this.rockets[i];
-      r.age += dt; r.trail -= dt;
-      const step = dt * 19;
-      const hit = this.trace(r.mesh.position, r.direction, step);
-      if (hit || r.age > 5) {
+      const flightTime = Math.min(dt, Math.max(0, rocketLifetime - r.age));
+      r.age += flightTime; r.trail -= flightTime;
+      const step = flightTime * rocketSpeed;
+      const hit = step > 0 ? this.trace(r.mesh.position, r.direction, step) : null;
+      if (hit || r.age >= rocketLifetime) {
         if (hit) this.explode(hit.point, rocketBlastRadius);
         r.mesh.removeFromParent(); this.rockets.splice(i, 1); continue;
       }
