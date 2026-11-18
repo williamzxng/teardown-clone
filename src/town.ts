@@ -7,7 +7,7 @@ import { BreakableProps, type Setting } from './props';
 import type { PropKind } from './prop-models';
 import { furnishTown } from './interiors';
 import { buildSignalStation, labelAndSetStation } from './signal-station';
-import { buildNorthFerry, ferryHorizon, labelAndSetNorthFerry, paintNorthFerry } from './north-ferry';
+import { buildJuniperRow, neighborhoodHorizon, labelAndSetJuniperRow, paintJuniperRow } from './juniper-row';
 
 type Hue = number;
 type Opening = [from: number, to: number, bottom: number, top: number];
@@ -109,7 +109,7 @@ export function buildTown(world: VoxelWorld, scene: THREE.Scene, legacyRestore=f
   for(let j=0;j<4;j++)ground(-16.70,9.05+j*.75,-13.55,9.08+j*.75,0x938c7b,.022);
   pavement(4,7.5,23,9.0,'southeast-paving');
   buildWorksYard(world,ground);
-  paintNorthFerry(ground);
+  paintJuniperRow(ground);
   lettering('WORKS YARD',9.75,3.51,18.506,4.08,.44,'#efe2bb',[9.75,3.51,18.38]);
   const streetGeometry = new THREE.BufferGeometry();
   streetGeometry.setAttribute('position',new THREE.Float32BufferAttribute(groundVertices,3));
@@ -685,7 +685,7 @@ export function buildTown(world: VoxelWorld, scene: THREE.Scene, legacyRestore=f
     silhouette(x,-.1,-99,6.5,h,7,[0xa39d84,0x9b8f75,0x9aa393][i%3]);
     silhouette(x-.3,h-.15,-99.3,7.1,.5,7.6,0x777e71);
   }
-  ferryHorizon(silhouette);
+  neighborhoodHorizon(silhouette);
   const backdrop = new THREE.InstancedMesh(new THREE.BoxGeometry(),new THREE.MeshLambertMaterial(),skyline.length);
   const transform=new THREE.Object3D();
   skyline.forEach((s,i)=>{
@@ -729,15 +729,15 @@ export function buildTown(world: VoxelWorld, scene: THREE.Scene, legacyRestore=f
   place(-5.85,.25,-26.82,-.27,'newspaper');
   place(-5.12,.25,-27.41,.39,'loose-page');
   place(-6.39,.25,-25.61,.23,'green-book');
-  buildNorthFerry(world);
-  labelAndSetNorthFerry(lettering,place);
+  buildJuniperRow(world);
+  labelAndSetJuniperRow(lettering,place);
   const props=new BreakableProps(world,scene,settings);
   return {
     bell,
     water,
     props,
     restoreDistrict,
-    restoreNorthFerry:()=>buildNorthFerry(world,true),
+    restoreJuniperRow:()=>buildJuniperRow(world,true),
     getBellState:()=>({y:bell.y,speed:bellSpeed}),
     setBellState(state:{y:number;speed:number}) {
       bell.y=state.y;bellSpeed=state.speed;bellObj.position.copy(bell);

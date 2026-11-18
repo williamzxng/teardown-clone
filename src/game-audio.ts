@@ -1,5 +1,4 @@
 let shared:AudioContext|undefined;
-export function existingGameAudio(){return shared;}
 export function unlockGameAudio():AudioContext|undefined{
   if(typeof AudioContext==='undefined')return;
   try{

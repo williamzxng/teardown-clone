@@ -2,7 +2,6 @@ import * as THREE from 'three';
 
 export type MaterialKind = 'brick' | 'wood' | 'glass' | 'metal' | 'plaster' | 'stone' | 'foliage' | 'ceramic' | 'paper';
 export interface Impact { velocity: THREE.Vector3; side?: number; }
-type RubbleImpact=(kind:MaterialKind,at:THREE.Vector3,energy:number)=>void;
 
 export const VOXEL_SIZE = 0.25;
 const SIZE = VOXEL_SIZE;
@@ -167,7 +166,7 @@ class RubbleField {
   private readonly shade = new THREE.Color();
   private nextSlot = 0;
 
-  constructor(scene: THREE.Scene,private readonly occupied: (x:number,y:number,z:number)=>boolean,private readonly impact:RubbleImpact) {
+  constructor(scene: THREE.Scene,private readonly occupied: (x:number,y:number,z:number)=>boolean) {
     this.mesh.name='Material rubble';
     this.mesh.count=0;
     this.mesh.frustumCulled=false;
@@ -394,7 +393,6 @@ class RubbleField {
           const floor=this.groundUnder(p,oldBottom,nextY-half);
           if(nextY-half<=floor.height){
             pos.y=floor.height+half;
-            if(v.y< -1.35)this.impact(p.material,pos,-v.y*Math.min(1.4,.38+p.size.length()));
             if(p.bounces<3 && -v.y*response.rebound>.63){
               p.bounces++;v.y*=-response.rebound*rand(.83,1.1);v.x*=.69;v.z*=.69;
               p.spin.multiplyScalar(.46);p.spin.x+=v.z*.58;p.spin.z-=v.x*.58;continue;
@@ -460,7 +458,6 @@ class RubbleField {
 }
 
 export class VoxelWorld {
-  onRubbleImpact?:RubbleImpact;
   private paintGroups=new Map<number,string>();
   private movedPaint=new Map<number,{key:number;group:string;turn:number}>();
   registerPaint(position:THREE.Vector3, fallbackGroup?:string){
@@ -502,7 +499,7 @@ export class VoxelWorld {
   private rubbleGroup = 0;
 
   constructor(private readonly scene: THREE.Scene) {
-    this.fragments=new RubbleField(scene,(x,y,z)=>this.solidAt(x,y,z),(kind,p,energy)=>this.onRubbleImpact?.(kind,p,energy));
+    this.fragments=new RubbleField(scene,(x,y,z)=>this.solidAt(x,y,z));
   }
 
   box(x0: number, y0: number, z0: number, x1: number, y1: number, z1: number, color: number, material: MaterialKind = 'plaster', group = 'town'): void {
@@ -560,10 +557,6 @@ export class VoxelWorld {
   solidAt(x: number, y: number, z: number): boolean {
     return this.cells.has(pack(Math.floor(x / SIZE), Math.floor(y / SIZE), Math.floor(z / SIZE)));
   }
-  materialAt(x:number,y:number,z:number){
-    return this.cells.get(pack(Math.floor(x/SIZE),Math.floor(y/SIZE),Math.floor(z/SIZE)))?.material;
-  }
-
   raycast(origin: THREE.Vector3, direction: THREE.Vector3, max: number): RayHit | null {
     const voxel=this.voxelRay(origin,direction,max);
     if(!this.props || direction.lengthSq()===0 || max<0)return voxel;
@@ -811,7 +804,6 @@ export class VoxelWorld {
     const reused = new Map<Surface, Surface>();
     let minY = Infinity;
     const slam=Math.max(0,-piece.velocity.y-2.4);
-    if(slam>0)this.onRubbleImpact?.(piece.cells.values().next().value?.material??'stone',contact,slam+2);
     const breakLimit=slam>0?Math.min(22,Math.floor(Math.sqrt(piece.cells.size)*slam*.26)):0;
     let broken=0;
     for (const [key, original] of piece.cells) {
@@ -894,7 +886,7 @@ export class VoxelWorld {
     };
   }
 
-  restoreCheckpoint(saved: WorldCheckpoint): void {
+  restoreCheckpoint(saved: WorldCheckpoint, retiredGroups?: ReadonlySet<string>): void {
     // Decode first: an incomplete or incompatible record cannot partly replace the live voxel world.
     const invalid = () => { throw new Error('The voxel checkpoint is incompatible or damaged.'); };
     if (saved?.version !== 1 || !Array.isArray(saved.palette) || saved.palette.length > 500_000 ||
@@ -914,7 +906,8 @@ export class VoxelWorld {
       const result = new Map<number,Surface>();
       for (let i=0;i<cells.keys.length;i++) {
         if (!validKey(cells.keys[i]) || cells.surfaces[i]>=palette.length) invalid();
-        result.set(cells.keys[i],palette[cells.surfaces[i]]);
+        const surface=palette[cells.surfaces[i]];
+        if(!retiredGroups?.has(surface.group))result.set(cells.keys[i],surface);
       }
       return result;
     };
@@ -945,11 +938,12 @@ export class VoxelWorld {
     }
     this.impulses.length=0;
     for(const i of saved.impulses??[])this.impulses.push({center:[...i.center],velocity:[...i.velocity],radius:i.radius});
-    for(const s of palette)this.surfaces.set(`${s.color.getHex()}/${s.material}/${s.group}`,s);
-    for(const [name,base] of saved.foundations)this.foundations.set(name,base);
-    for(const [name,seeds] of saved.supportSeeds)this.supportSeeds.set(name,new Set(seeds));
+    for(const s of palette)if(!retiredGroups?.has(s.group))this.surfaces.set(`${s.color.getHex()}/${s.material}/${s.group}`,s);
+    for(const [name,base] of saved.foundations)if(!retiredGroups?.has(name))this.foundations.set(name,base);
+    for(const [name,seeds] of saved.supportSeeds)if(!retiredGroups?.has(name))this.supportSeeds.set(name,new Set(seeds));
     for(const [key,surface] of cells)this.write(xOf(key),yOf(key),zOf(key),surface);
     for(const {snapshot:p,cells:cluster} of sections){
+      if(!cluster.size)continue;
       const origin=new THREE.Vector3(...p.origin);
       const mesh=new THREE.Mesh(this.meshGeometry(cluster.keys(),cluster,origin),this.materials);
       mesh.name='Detached voxel section';mesh.castShadow=mesh.receiveShadow=true;

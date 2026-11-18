@@ -1,6 +1,8 @@
 import * as THREE from 'three';
 
 const STEP=.25;
+// A flow centred exactly on a voxel seam must quantise to the same cell as it drains.
+const gridIndex=(metres:number)=>Math.floor(metres/STEP+1e-8);
 const corners=[
   [[1,0,0],[1,1,0],[1,1,1],[1,0,1]], [[0,0,1],[0,1,1],[0,1,0],[0,0,0]],
   [[0,1,1],[1,1,1],[1,1,0],[0,1,0]], [[0,0,0],[1,0,0],[1,0,1],[0,0,1]],
@@ -22,7 +24,7 @@ class WaterFaces extends THREE.Mesh<THREE.BufferGeometry,THREE.MeshLambertMateri
       const a=i*4,k=i*6;indices[k]=a;indices[k+1]=a+1;indices[k+2]=a+2;indices[k+3]=a;indices[k+4]=a+2;indices[k+5]=a+3;
     }
     geo.setIndex(new THREE.BufferAttribute(indices,1));geo.setDrawRange(0,0);
-    super(geo,new THREE.MeshLambertMaterial({vertexColors:true,transparent:true,opacity,depthWrite:true}));
+    super(geo,new THREE.MeshLambertMaterial({vertexColors:true,transparent:opacity<1,opacity,depthWrite:true}));
     this.frustumCulled=false;this.receiveShadow=true;
     this.vertices=new Float32Array(limit*12);this.lighting=new Float32Array(limit*12);this.directions=new Float32Array(limit*12);
     geo.setAttribute('position',new THREE.BufferAttribute(this.vertices,3).setUsage(THREE.DynamicDrawUsage));
@@ -57,7 +59,11 @@ export class VoxelJet extends WaterFaces {
   private readonly grid=new Int16Array(2048*3);
   private readonly flow=new Float32Array(2048*4);
   private readonly tint=new THREE.Color(0x65a9ae);
-  constructor(){super(2048*6,.87);this.name='Water escaping through tank breaches';}
+  constructor(){
+    super(2048*6,1);
+    this.material.side=THREE.DoubleSide;
+    this.name='Water escaping through tank breaches';
+  }
   begin(){this.lookup.clear();this.quads=0;}
 
   addTrail(trail:WaterNode[],solid:(x:number,y:number,z:number)=>boolean){
@@ -75,8 +81,8 @@ export class VoxelJet extends WaterFaces {
         for(let u=0;u<=nu;u++)for(let v=0;v<=nv;v++){
           const su=u/nu*2-1,sv=v/nv*2-1;
           if(nu>2&&nv>2&&Math.abs(su)+Math.abs(sv)>1.78)continue;
-          const ix=Math.floor((x+tx*width*su+bx*thick*sv)/STEP),iy=Math.max(0,Math.floor((y+by*thick*sv)/STEP));
-          const iz=Math.floor((z+tz*width*su+bz*thick*sv)/STEP),k=key(ix,iy,iz);
+          const ix=gridIndex(x+tx*width*su+bx*thick*sv),iy=Math.max(0,gridIndex(y+by*thick*sv));
+          const iz=gridIndex(z+tz*width*su+bz*thick*sv),k=key(ix,iy,iz);
           if(this.lookup.has(k)||this.lookup.size>=2048)continue;
           if(solid((ix+.5)*STEP,(iy+.5)*STEP,(iz+.5)*STEP))continue;
           const idx=this.lookup.size,g=3*idx,h=4*idx;
@@ -87,11 +93,15 @@ export class VoxelJet extends WaterFaces {
     }
   }
 
-  finish(time:number){
+  finish(time:number,solid:(x:number,y:number,z:number)=>boolean){
     for(const [k,i] of this.lookup){
       const x=this.grid[i*3],y=this.grid[i*3+1],z=this.grid[i*3+2];
       const mottling=.92+.045*Math.sin(x*.81+y*1.32+z*.64+time*1.95);
       for(let face=0;face<6;face++)if(!this.lookup.has(k+offsets[face])){
+        // The wall already supplies this boundary. A second coplanar face
+        // changes colour with camera depth precision at a grazing angle.
+        const normal=normals[face];
+        if(solid((x+.5+normal[0])*STEP,(y+.5+normal[1])*STEP,(z+.5+normal[2])*STEP))continue;
         this.face(x*STEP,y*STEP,z*STEP,STEP,STEP,STEP,face,this.tint,mottling*(face===2?1.14:1));
       }
     }
@@ -99,7 +109,7 @@ export class VoxelJet extends WaterFaces {
   }
 
   sample(x:number,y:number,z:number,out:THREE.Vector3){
-    const slot=this.lookup.get(key(Math.floor(x/STEP),Math.floor(y/STEP),Math.floor(z/STEP)));
+    const slot=this.lookup.get(key(gridIndex(x),gridIndex(y),gridIndex(z)));
     if(slot===undefined)return 0;
     const i=slot*4;out.set(this.flow[i],this.flow[i+1],this.flow[i+2]);return this.flow[i+3];
   }

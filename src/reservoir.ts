@@ -48,6 +48,7 @@ export function reservoirGeometry(profile:TankProfile){
   for(const [ix,iz] of profile.interior){
     const l=ix*CELL,r=l+CELL,b=iz*CELL,f=b+CELL;
     face([[l,1,f],[r,1,f],[r,1,b],[l,1,b]],[0,1,0]);
+    face([[l,0,b],[r,0,b],[r,0,f],[l,0,f]],[0,-1,0]);
     if(!occupied.has(ix+1+32*iz))face([[r,0,b],[r,1,b],[r,1,f],[r,0,f]],[1,0,0]);
     if(!occupied.has(ix-1+32*iz))face([[l,0,f],[l,1,f],[l,1,b],[l,0,b]],[-1,0,0]);
     if(!occupied.has(ix+32*(iz+1)))face([[r,0,f],[r,1,f],[l,1,f],[l,0,f]],[0,0,1]);

@@ -26,6 +26,11 @@ export class Player {
     this.vertical=0;this.grounded=false;this.moving=false
     this.applyView()
   }
+  moveToClearStreetIfBlocked(streets:readonly Vector3[]){
+    if(!this.overlaps(this.feet.x,this.feet.y,this.feet.z,true))return
+    const clear=streets.find(p=>!this.overlaps(p.x,p.y,p.z,true))
+    if(clear)this.standAt(clear,this.yaw)
+  }
   reset(){
     this.feet.set(0,.02,4.5)
     this.yaw=.23
@@ -46,10 +51,12 @@ export class Player {
     this.camera.rotation.set(this.pitch,this.yaw,0,'YXZ')
     this.camera.updateMatrixWorld()
   }
-  private overlaps(x:number,y:number,z:number){
+  private overlaps(x:number,y:number,z:number,checkInterior=false){
     if(y<-.002) return true
-    for(const dx of [-playerRadius,playerRadius]){
-      for(const dz of [-playerRadius,playerRadius]){
+    // A restored player can straddle a thin wall with all four corners in the clear.
+    const offsets=checkInterior?[-playerRadius,0,playerRadius]:[-playerRadius,playerRadius]
+    for(const dx of offsets){
+      for(const dz of offsets){
         for(let dy=.025;dy<playerHeight;dy+=.23){
           if(this.world.solidAt(x+dx,y+dy,z+dz)||this.vehicleSolid?.(x+dx,y+dy,z+dz)) return true
         }

@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import type { MaterialKind, VoxelWorld } from './voxel';
+import type { VoxelWorld } from './voxel';
 import { unlockGameAudio } from './game-audio';
 
 const forward = new THREE.Vector3(0, 0, -1);
@@ -146,8 +146,7 @@ function tnt(material: THREE.Material, hand: boolean) {
 }
 
 
-type SoundName = 'swing' | 'hit' | 'glass' | 'shot' | 'launch' | 'throw' | 'bounce' | 'blast' | 'bell' | 'ceramic' | 'book' | 'metal'
-  | 'boot' | 'board' | 'grate' | 'splash' | 'land' | 'chips' | 'timber';
+type SoundName = 'swing' | 'hit' | 'glass' | 'shot' | 'launch' | 'throw' | 'bounce' | 'blast' | 'bell' | 'ceramic' | 'book' | 'metal';
 
 class WorkshopAudio {
   private context?: AudioContext;
@@ -155,7 +154,7 @@ class WorkshopAudio {
   private master?: GainNode;
   muted = false;
 
-  play(name: SoundName, volume = 1,pan=0) {
+  play(name: SoundName, volume = 1) {
     if (this.muted || typeof AudioContext === 'undefined') return;
     if (!this.context) {
       this.context = unlockGameAudio();
@@ -175,17 +174,12 @@ class WorkshopAudio {
     const ctx = this.context;
     if (ctx.state === 'suspended') void ctx.resume().catch(() => {});
     const start = ctx.currentTime;
-    const panner=Math.abs(pan)>.012?ctx.createStereoPanner():undefined;
-    if(panner){panner.pan.value=pan;panner.connect(this.master!);}
-    let voices=0;
-    const ended=()=>{if(--voices===0)panner?.disconnect();};
     const fade = (t: number, duration: number, gain: number) => {
       const envelope = ctx.createGain();
       envelope.gain.setValueAtTime(0.0001, t);
       envelope.gain.exponentialRampToValueAtTime(Math.max(.0002, gain * volume), t + .006);
       envelope.gain.exponentialRampToValueAtTime(.0001, t + duration);
-      envelope.connect(panner??this.master!);
-      voices++;
+      envelope.connect(this.master!);
       return envelope;
     };
     const tone = (frequency: number, end: number, duration: number, gain: number, delay = 0, wave: OscillatorType = 'sine') => {
@@ -196,7 +190,7 @@ class WorkshopAudio {
       oscillator.frequency.setValueAtTime(frequency, t);
       oscillator.frequency.exponentialRampToValueAtTime(end, t + duration);
       oscillator.connect(envelope);
-      oscillator.onended = () => { oscillator.disconnect(); envelope.disconnect(); ended(); };
+      oscillator.onended = () => { oscillator.disconnect(); envelope.disconnect(); };
       oscillator.start(t); oscillator.stop(t + duration);
     };
     const hiss = (hz: number, end: number, duration: number, gain: number, delay = 0) => {
@@ -209,8 +203,8 @@ class WorkshopAudio {
       filter.frequency.setValueAtTime(hz, t);
       filter.frequency.exponentialRampToValueAtTime(end, t + duration);
       source.connect(filter); filter.connect(envelope);
-      source.onended = () => { source.disconnect(); filter.disconnect(); envelope.disconnect(); ended(); };
-      source.start(t,Math.random()*.18); source.stop(t + duration);
+      source.onended = () => { source.disconnect(); filter.disconnect(); envelope.disconnect(); };
+      source.start(t); source.stop(t + duration);
     };
     switch (name) {
       case 'swing': hiss(1300, 470, .13, .28); break;
@@ -223,13 +217,6 @@ class WorkshopAudio {
       case 'ceramic': tone(1450, 940, .14, .16); tone(2210, 1200, .09, .095, .028); break;
       case 'book': hiss(1600, 420, .14, .31); tone(210, 96, .095, .16); break;
       case 'metal': tone(790, 460, .16, .14, 0, 'triangle'); tone(1530, 750, .10, .085, .025); break;
-      case 'boot': tone(106,52,.075,.22); hiss(1900,380,.086,.20,.018); break;
-      case 'board': tone(198,112,.12,.24,0,'triangle'); tone(314,235,.08,.09,.012); hiss(1300,450,.07,.12); break;
-      case 'grate': tone(384,303,.13,.18,0,'triangle'); tone(792,642,.085,.09,.015); hiss(2700,740,.06,.15); break;
-      case 'splash': hiss(3300,480,.17,.30); tone(680,180,.065,.12,.022); hiss(2100,940,.075,.12,.08); break;
-      case 'land': tone(112,40,.17,.44); hiss(1300,240,.16,.26); break;
-      case 'chips': hiss(3300,570,.075,.29); tone(350,116,.07,.13,0,'triangle'); hiss(2200,850,.05,.12,.085); break;
-      case 'timber': tone(204,92,.14,.27,0,'triangle'); tone(310,185,.095,.11,.026); hiss(1500,400,.07,.13); break;
       case 'blast': tone(109, 32, .62, .84); hiss(5400, 170, .72, .98); hiss(1550, 330, .28, .26, .11); break;
       case 'bell': tone(1060, 1055, .87, .30); tone(1665, 1658, .56, .17); tone(2763, 2750, .35, .10); break;
     }
@@ -356,11 +343,6 @@ export class Toolbelt {
   private dust: Bits;
   private sparks: Bits;
   private sound = new WorkshopAudio();
-  private stride=0;
-  private footSide=1;
-  private nextClatter=0;
-  private clatter:{name:SoundName;volume:number;pan:number}|null=null;
-  private hearing=new THREE.Vector3();
   private timer = 0;
   private motion = 0;
   private bob = 0;
@@ -394,31 +376,6 @@ export class Toolbelt {
   setVisible(visible: boolean) { this.mount.visible = visible; }
   setMuted(muted: boolean) { this.sound.setMuted(muted); }
   ringBell() { this.sound.play('bell'); }
-  footfalls(feet:THREE.Vector3,distance:number,landingSpeed:number){
-    if(this.sound.muted)return;
-    this.stride+=distance;
-    const landed=landingSpeed>2.8;
-    if(!landed&&this.stride<1.75)return;
-    this.stride=landed?0:this.stride%1.75;
-    this.footSide*=-1;
-    const kind=this.world.materialAt(feet.x,feet.y-.06,feet.z);
-    const wet=this.world.hasWaterFlow?.()&&this.world.waterFlow?.(feet.x,feet.y+.009,feet.z,this.hearing);
-    const name=wet?'splash':kind==='wood'?'board':kind==='metal'?'grate':'boot';
-    this.sound.play(name,(landed?.82:.55)*(1+Math.random()*.13),this.footSide*.09);
-    if(landed)this.sound.play('land',Math.min(.95,landingSpeed*.085));
-  }
-  rubbleImpact(kind:MaterialKind,point:THREE.Vector3,energy:number){
-    if(this.sound.muted||this.timer<this.nextClatter)return;
-    const offset=this.hearing.copy(point).sub(this.camera.position),distance=offset.length();
-    if(distance>27)return;
-    const volume=Math.min(.85,energy*.14)/(1+distance*.16);
-    if(volume<.045||(this.clatter&&volume<=this.clatter.volume))return;
-    const e=this.camera.matrixWorld.elements;
-    const pan=THREE.MathUtils.clamp((offset.x*e[0]+offset.y*e[1]+offset.z*e[2])/Math.max(1,distance),-.86,.86);
-    const name=kind==='wood'?'timber':kind==='metal'?'metal':kind==='ceramic'?'ceramic':kind==='glass'?'glass':kind==='paper'?'book':'chips';
-    this.clatter={name,volume,pan};
-  }
-
   saveState(): EquipmentCheckpoint {
     return {
       cooldown:this.cooldown,seed:this.seed,
@@ -672,10 +629,6 @@ export class Toolbelt {
   update(dt: number, moving: boolean) {
     this.flash.intensity=Math.max(0,this.flash.intensity-dt*510);
     this.timer += dt;
-    if(this.clatter){
-      this.sound.play(this.clatter.name,this.clatter.volume,this.clatter.pan);
-      this.clatter=null;this.nextClatter=this.timer+.085;
-    }
     this.motion += dt * (moving ? 9.4 : 2.1);
     this.bob += ((moving ? 1 : 0) - this.bob) * Math.min(1, dt * 8);
     this.cooldown = Math.max(0, this.cooldown - dt);

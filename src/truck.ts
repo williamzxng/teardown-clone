@@ -218,10 +218,6 @@ class Diesel {
   private paused=false;
   private target=0;
   private lastImpact=-1;
-  private nextReverse=0;
-  private nextBrake=0;
-  private braking=false;
-  private brakeAir?:AudioBuffer;
   start() {
     if(!this.context){
       const ctx=unlockGameAudio();if(!ctx)return;
@@ -234,7 +230,7 @@ class Diesel {
     }
     if(this.context.state==='suspended')void this.context.resume().catch(()=>{});
   }
-  tick(speed:number,throttle:number,driving:boolean,brake=false) {
+  tick(speed:number,throttle:number,driving:boolean) {
     if(!this.context)return;
     const t=this.context.currentTime;
     const load=Math.min(1,Math.abs(speed)/10+.19*Math.abs(throttle));
@@ -243,34 +239,6 @@ class Diesel {
     this.filter!.frequency.setTargetAtTime((driving?173:110)+load*290,t,.12);
     this.target=driving?.034+load*.022:0;
     this.gain!.gain.setTargetAtTime(this.target,t,.09);
-    const reversing=driving&&speed<-.65&&throttle<0;
-    if(reversing&&!this.muted&&!this.paused&&t>=this.nextReverse){
-      this.reverseAlarm(t);this.nextReverse=t+1.42;
-    }
-    const slowing=driving&&brake;
-    if(slowing&&!this.braking&&Math.abs(speed)>2&&!this.muted&&!this.paused&&t>=this.nextBrake){
-      this.brakeHiss(t);this.nextBrake=t+.85;
-    }
-    this.braking=slowing;
-  }
-  private reverseAlarm(t:number){
-    const ctx=this.context!,tone=ctx.createOscillator(),gain=ctx.createGain();
-    tone.type='sine';tone.frequency.value=824;
-    gain.gain.setValueAtTime(.0001,t);gain.gain.linearRampToValueAtTime(.030,t+.021);
-    gain.gain.setValueAtTime(.030,t+.14);gain.gain.exponentialRampToValueAtTime(.0001,t+.18);
-    tone.connect(gain);gain.connect(this.master!);
-    tone.onended=()=>{tone.disconnect();gain.disconnect();};tone.start(t);tone.stop(t+.19);
-  }
-  private brakeHiss(t:number){
-    const ctx=this.context!,source=ctx.createBufferSource(),band=ctx.createBiquadFilter(),gain=ctx.createGain();
-    if(!this.brakeAir){
-      this.brakeAir=ctx.createBuffer(1,Math.ceil(ctx.sampleRate*.22),ctx.sampleRate);
-      const data=this.brakeAir.getChannelData(0);for(let i=0;i<data.length;i++)data[i]=Math.random()*2-1;
-    }
-    source.buffer=this.brakeAir;band.type='bandpass';band.frequency.value=1510;band.Q.value=.65;
-    gain.gain.setValueAtTime(.001,t);gain.gain.linearRampToValueAtTime(.082,t+.018);gain.gain.exponentialRampToValueAtTime(.0001,t+.21);
-    source.connect(band);band.connect(gain);gain.connect(this.master!);
-    source.onended=()=>{source.disconnect();band.disconnect();gain.disconnect();};source.start(t);
   }
   private volume(){if(this.context)this.master!.gain.setTargetAtTime(this.muted||this.paused?0:1,this.context.currentTime,.012);}
   hit(speed:number,side:number) {
@@ -557,7 +525,7 @@ export class ConstructionTruck {
       this.impulse.set(-Math.sin(this.facing)*this.speed,0,-Math.cos(this.facing)*this.speed);
       this.world.pushDebris(this.localPoint(0,.53,z,this.scratch),1.35,{velocity:this.impulse});
     }
-    this.diesel.tick(this.speed,input.forward,this.driving,input.brake);
+    this.diesel.tick(this.speed,input.forward,this.driving);
     if(this.driving)this.cameraFollow(camera,dt);
   }
   saveState():TruckSnapshot {
@@ -574,6 +542,19 @@ export class ConstructionTruck {
     this.yawKick=s.yawKick??0;this.impactLean=s.impactLean??0;this.sweepTime=s.sweepTime??0;
     if(this.driving)this.diesel.start();
     this.pose();
+  }
+  moveToClearStreetIfBlocked(streets:readonly THREE.Vector3[]){
+    if(!this.contactAt(this.position.x,this.position.z,this.facing))return;
+    const oldY=this.position.y;
+    for(const p of streets){
+      this.position.y=p.y;
+      if(this.contactAt(p.x,p.z,0))continue;
+      this.position.copy(p);this.facing=0;
+      this.speed=this.turn=this.fall=this.pushX=this.pushZ=this.pressure=0;
+      this.rampPitch=this.rampRoll=this.jolt=this.impactLean=this.yawKick=0;
+      this.cameraReady=false;this.pose();return;
+    }
+    this.position.y=oldY;
   }
   dispose(){this.chassis.removeFromParent();this.geometries.forEach(g=>g.dispose());this.material.dispose();this.glass.dispose();this.diesel.dispose();}
 }

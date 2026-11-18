@@ -2,7 +2,6 @@ import * as THREE from 'three';
 import { VoxelWorld } from './voxel';
 import { tankProfile, reservoirGeometry, TANK_RADIUS, ORIGINAL_RADIUS, TANK_FLOOR as FLOOR, type TankProfile, type Opening } from './reservoir';
 import { VoxelJet, VoxelPool, type WaterNode } from './water-voxels';
-import { WaterAudio } from './water-audio';
 
 const CELL=.25, FULL=9.34, G=9.8;
 const ORIFICE_AREA=CELL*CELL*.57;
@@ -27,7 +26,6 @@ const cardinal = [[1,0],[-1,0],[0,1],[0,-1]];
 
 
 export class WaterTank {
-  private readonly sound=new WaterAudio();
   private readonly root=new THREE.Group();
   private profile:TankProfile;
   private get probes(){return this.profile.probes;}
@@ -80,7 +78,7 @@ export class WaterTank {
     this.bed.fill(NaN);
     this.profile=tankProfile(cx,cz,TANK_RADIUS,world);
     this.volume=this.area*(FULL-FLOOR);
-    this.fill=new THREE.Mesh(reservoirGeometry(this.profile),new THREE.MeshLambertMaterial({color:0x4d9293,transparent:true,opacity:.92}));
+    this.fill=new THREE.Mesh(reservoirGeometry(this.profile),new THREE.MeshLambertMaterial({color:0x4d9293,side:THREE.DoubleSide}));
     this.fill.name='Reservoir waterline';
     this.fill.renderOrder=1;
     this.root.add(this.fill);
@@ -105,7 +103,10 @@ export class WaterTank {
   private drawFill() {
     const height=this.volume/this.area;
     this.fill.visible=height>.008 && !this.drained && (this.absent.size>0||this.roofOpen);
-    this.fill.position.set(this.cx,FLOOR,this.cz);this.fill.scale.y=height;
+    // Keep both sides of the water visible through a breach, without sharing an
+    // exact depth plane with the wall, floor or adjacent exterior water voxels.
+    this.fill.position.set(this.cx,FLOOR+.003,this.cz);
+    this.fill.scale.set(.9985,Math.max(0,height-.003),.9985);
   }
 
   private scanShell() {
@@ -162,26 +163,40 @@ export class WaterTank {
     }
     out.rate=rate;if(!rate){out.age=0;return;}
     x/=rate;y/=rate;z/=rate;
-    // Always originate at an open, submerged cell, including irregular L-shaped holes.
-    let nearest:Opening|undefined,dist=Infinity;
+    // Project the pressure centre into the wetted aperture. Snapping to the nearest
+    // cell centre makes a symmetric hole alternate lips on nearly every frame.
+    let nearest:Opening|undefined,dist=Infinity,lipX=x,lipY=y,lipZ=z;
     for(const h of out.holes) {
-      if(!h.floor && h.y-.125>=level-.006)continue;
-      const d=(x-h.x)**2+(y-h.y)**2+(z-h.z)**2;
-      if(d<dist){dist=d;nearest=h;}
+      const bottom=h.y-CELL/2;
+      if(!h.floor && bottom>=level-.006)continue;
+      let px:number,pz:number;
+      if(h.floor){
+        px=THREE.MathUtils.clamp(x,h.x-CELL/2,h.x+CELL/2);
+        pz=THREE.MathUtils.clamp(z,h.z-CELL/2,h.z+CELL/2);
+      }else{
+        const tx=h.nz,tz=-h.nx,span=CELL/(2*Math.max(Math.abs(tx),Math.abs(tz)));
+        const tangent=THREE.MathUtils.clamp((x-h.x)*tx+(z-h.z)*tz,-span,span);
+        px=h.x+tx*tangent;pz=h.z+tz*tangent;
+      }
+      const py=h.floor?y:THREE.MathUtils.clamp(y,bottom,Math.min(level,bottom+CELL));
+      const d=(x-px)**2+(y-py)**2+(z-pz)**2;
+      if(!nearest || d<dist-1e-9 || (Math.abs(d-dist)<=1e-9 && h.key<nearest.key)){
+        dist=d;nearest=h;lipX=px;lipY=py;lipZ=pz;
+      }
     }
     const origin=nearest!;
     const norm=Math.hypot(nx,ny,nz)||1;
     nx/=norm;ny/=norm;nz/=norm;
     if(Math.hypot(nx,nz)<.05 && !origin.floor){nx=origin.nx;nz=origin.nz;}
-    out.x=origin.x+origin.nx*.19;out.z=origin.z+origin.nz*.19;
-    out.y=origin.floor?FLOOR-.28:Math.min(level-.01,Math.max(origin.y-.115,Math.min(origin.y+.09,y)));
+    out.x=lipX+origin.nx*.19;out.z=lipZ+origin.nz*.19;
+    out.y=origin.floor?FLOOR-.28:Math.min(level-.003,lipY);
     const speed=Math.max(.30,Math.sqrt(2*G*Math.max(.02,level-out.y))*.51)*(.74+.26*prime);
     out.vx=nx*speed;out.vy=ny*speed-.18;out.vz=nz*speed;
     out.radius=Math.min(1.12,Math.max(.075,Math.sqrt(rate/(Math.PI*speed))*1.40));
     const lateral=Math.hypot(nx,nz),tx=lateral>.05?nz/lateral:1,tz=lateral>.05?-nx/lateral:0;
     let left=Infinity,right=-Infinity;
     for(const h of out.holes) if(h.floor||h.y-.125<level) {
-      const v=(h.x-origin.x)*tx+(h.z-origin.z)*tz;left=Math.min(left,v);right=Math.max(right,v);
+      const v=(h.x-lipX)*tx+(h.z-lipZ)*tz;left=Math.min(left,v);right=Math.max(right,v);
     }
     const width=Math.max(out.radius,Math.min(.92,(right-left+CELL)*.57));
     this.sections.set(out.holes[0].key,{width,thick:Math.max(.042,out.radius*out.radius/width*.86),tx,tz});
@@ -277,7 +292,6 @@ export class WaterTank {
       while(this.world.solidAt(this.gridX(index),height+.07,this.gridZ(index)))height+=CELL;
     }
     this.bed[index]=height;this.pool[index]+=d.volume;this.wet.add(index);
-    this.sound.impact(x,y,z,d.volume,Math.hypot(d.vx,d.vy,d.vz));
     if(d.stream!==undefined){
       this.trailEnds.delete(d.stream);
       if(this.trailEnds.size>=64)this.trailEnds.delete(this.trailEnds.keys().next().value!);
@@ -440,7 +454,7 @@ export class WaterTank {
     const bySize=[...streams.values()].sort((a,b)=>(b[0].width??b[0].radius)*b.length-(a[0].width??a[0].radius)*a.length);
     for(const trail of bySize){trail.sort((a,b)=>(b.born??0)-(a.born??0));this.jets.addTrail(trail,this.occupied);}
     for(const d of this.drops)if(d.stream===undefined)this.jets.addTrail([d],this.occupied);
-    this.jets.finish(this.elapsed);
+    this.jets.finish(this.elapsed,this.occupied);
   }
 
   private surfaceAt(x:number,z:number){
@@ -453,9 +467,6 @@ export class WaterTank {
   get hasFlow(){return this.drops.length>0||this.wet.size>0||this.jets.geometry.drawRange.count>0;}
   get shellRadius(){return this.profile.radius;}
 
-  unlockAudio(){this.sound.unlock();}
-  setAudioState(muted:boolean,paused:boolean){this.sound.setState(muted,paused);}
-  setListener(camera:THREE.Camera){this.sound.setListener(camera);}
 
   /** Fills a reusable vector with local water velocity. Returns surface immersion or jet thickness in metres. */
   sampleFlow(x:number,y:number,z:number,out:THREE.Vector3):number{
@@ -509,7 +520,6 @@ export class WaterTank {
     }
     if(this.wet.size){this.poolTime+=dt;if(this.poolTime>=.09){this.poolTime=0;this.spread();}}
     if(this.waves.length||this.ripples.count)this.drawWaves(dt);
-    this.sound.update(dt,this.outlets,this.drops,this.drained);
   }
 
   captureCheckpoint(): WaterCheckpoint {
@@ -545,7 +555,6 @@ export class WaterTank {
       d.volume<0||d.radius<0||[d.born,d.width,d.thick,d.tx,d.tz].some(v=>v!==undefined&&!Number.isFinite(v))||(d.stream!==undefined&&!Number.isInteger(d.stream)))invalid();
     for(const w of saved.waves??[])if(!w||![w.x,w.y,w.z,w.age,w.size,w.angle].every(Number.isFinite)||w.size<=0||w.age<0)invalid();
     for(const [i,volume,bed,px=0,pz=0] of saved.ground)if(!Number.isInteger(i)||i<0||i>=this.pool.length||!Number.isFinite(volume)||volume<0||![bed,px,pz].every(Number.isFinite))invalid();
-    this.sound.reset();
     if(profile!==this.profile){this.fill.geometry.dispose();this.fill.geometry=reservoirGeometry(profile);this.profile=profile;}
     this.roofOpen=this.profile.interior.some(([ix,iz])=>!this.world.solidAt(this.cx+(ix+.5)*CELL,9.625,this.cz+(iz+.5)*CELL));
     this.fieldTime=0;this.volume=saved.volume;this.drained=saved.drained;this.elapsed=saved.elapsed;this.scanTime=saved.scanTime;this.poolTime=saved.poolTime;
@@ -562,7 +571,6 @@ export class WaterTank {
   }
 
   dispose() {
-    this.sound.reset();
     this.scene.remove(this.root);
     for(const mesh of [this.fill,this.sheets,this.droplets,this.foam,this.jets,this.ripples]) {
       mesh.geometry.dispose();(mesh.material as THREE.Material).dispose();if(mesh instanceof THREE.InstancedMesh)mesh.dispose();
