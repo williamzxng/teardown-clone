@@ -4,6 +4,8 @@ import { VoxelWorld, type MaterialKind } from './voxel';
 import { WaterTank } from './water';
 import { BreakableProps, type Setting } from './props';
 import type { PropKind } from './prop-models';
+import { furnishTown } from './interiors';
+import { buildSignalStation, labelAndSetStation } from './signal-station';
 
 type Hue = number;
 type Opening = [from: number, to: number, bottom: number, top: number];
@@ -20,7 +22,7 @@ function noise(x: number, z: number) {
   return n - Math.floor(n);
 }
 
-export function buildTown(world: VoxelWorld, scene: THREE.Scene) {
+export function buildTown(world: VoxelWorld, scene: THREE.Scene, legacyRestore=false) {
   const decoration = new THREE.Group();
   decoration.name = 'Waiver Bay details';
   scene.add(decoration);
@@ -98,7 +100,14 @@ export function buildTown(world: VoxelWorld, scene: THREE.Scene) {
   }
   pavement(-18,-30,-4,0,'west-paving');
   pavement(4,-29,17,0,'east-paving');
-  pavement(-26,7.5,-4,9.0,'southwest-paving');
+  // A dropped curb aligns the parking turnout with the intersection, leaving the travel lane clear.
+  pavement(-26,7.5,-7.5,9.0,'southwest-paving');
+  ground(-7.5,7.25,-4,16.35,0x92948a,.014);
+  ground(-7.39,9.1,-7.27,16.20,0xd7c68c,.023);
+  ground(-7.27,16.07,-4.25,16.20,0xd7c68c,.023);
+  for(let j=0;j<3;j++)ground(-4.40,10+j*2.10,-4.28,11.15+j*2.10,0xd7c68c,.023);
+  ground(-16.75,8.75,-13.5,12.0,0xb6a98d,.014);
+  for(let j=0;j<4;j++)ground(-16.70,9.05+j*.75,-13.55,9.08+j*.75,0x938c7b,.022);
   pavement(4,7.5,23,9.0,'southeast-paving');
   buildWorksYard(world,ground);
   lettering('WORKS YARD',9.75,3.51,18.506,4.08,.44,'#efe2bb',[9.75,3.51,18.38]);
@@ -538,7 +547,11 @@ export function buildTown(world: VoxelWorld, scene: THREE.Scene) {
     tower(tx-1.5,y,tz+1,tx+1.5,y+.25,tz+1.5,0x897857,'metal');
   }
   const water=new WaterTank(world,scene,tx,tz);
-  lettering('WB',tx,8.36,tz+2.255,1.38,.86,'#ebd4a4',[tx,8.36,tz+2.13],0,'bold 96px Georgia');
+  world.waterFlow=water.sampleFlow.bind(water);
+  world.hasWaterFlow=()=>water.hasFlow;
+  lettering('WB',tx,8.36,tz+2.755,1.38,.86,'#ebd4a4',[tx,8.36,tz+2.63],0,'bold 96px Georgia');
+  // In old checkpoints the tank has its original narrower shell.
+  const tankName=decals[decals.length-1];
 
   function streetTree(x:number,z:number,h:number,variant:number) {
     const plant=group(`tree-${x}-${z}`);
@@ -669,8 +682,8 @@ export function buildTown(world: VoxelWorld, scene: THREE.Scene) {
   for(let i=0;i<5;i++) {
     const x=-42+i*7.5, h=2.75+noise(i,33)*2.5;
     if(x>-15) continue;
-    silhouette(x,-.1,-34,6.5,h,7,[0xa39d84,0x9b8f75,0x9aa393][i%3]);
-    silhouette(x-.3,h-.15,-34.3,7.1,.5,7.6,0x777e71);
+    silhouette(x,-.1,-66,6.5,h,7,[0xa39d84,0x9b8f75,0x9aa393][i%3]);
+    silhouette(x-.3,h-.15,-66.3,7.1,.5,7.6,0x777e71);
   }
   const backdrop = new THREE.InstancedMesh(new THREE.BoxGeometry(),new THREE.MeshLambertMaterial(),skyline.length);
   const transform=new THREE.Object3D();
@@ -693,11 +706,34 @@ export function buildTown(world: VoxelWorld, scene: THREE.Scene) {
   bellObj.position.copy(bell); decoration.add(bellObj);
   let accumulated=1;
   let bellSpeed=0;
+  // Keep the order of existing place settings stable for saved games.
+  const originalGroups=legacyRestore?world.groupCellCounts():null;
+  furnishTown(group,place);
+  buildSignalStation(group('signal-station'));
+  const restoreDistrict=()=>{
+    if(originalGroups){
+      const restored=world.groupCellCounts();
+      const skip:Box=()=>{};
+      furnishTown(id=>originalGroups.get(id)===restored.get(id)?group(id):skip,()=>{});
+    }
+    buildSignalStation(group('signal-station'));
+  };
+  labelAndSetStation(lettering,place);
+  // Loose editions from the press have blown into the tank's east and south outfalls.
+  place(-1.50,0,-31.75,-.30,'loose-page');
+  place(1.50,0,-31.50,.49,'loose-page');
+  place(2.75,0,-32.25,-.69,'newspaper');
+  place(.32,0,-32.00,-.13,'blue-book');
+  place(.49,0,-31.85,.21,'loose-page');
+  place(-5.85,.25,-26.82,-.27,'newspaper');
+  place(-5.12,.25,-27.41,.39,'loose-page');
+  place(-6.39,.25,-25.61,.23,'green-book');
   const props=new BreakableProps(world,scene,settings);
   return {
     bell,
     water,
     props,
+    restoreDistrict,
     getBellState:()=>({y:bell.y,speed:bellSpeed}),
     setBellState(state:{y:number;speed:number}) {
       bell.y=state.y;bellSpeed=state.speed;bellObj.position.copy(bell);
@@ -708,6 +744,11 @@ export function buildTown(world: VoxelWorld, scene: THREE.Scene) {
       props.update(dt);
       accumulated+=dt;
       if(dt===0 || accumulated>.12) {
+        if(dt===0){
+          const oldTank=!world.solidAt(tx,9.37,tz+2.6)&&world.solidAt(tx,9.37,tz+2.1);
+          tankName.mesh.position.z=tz+(oldTank?2.255:2.755);
+          tankName.anchor.z=tz+(oldTank?2.13:2.63);
+        }
         for(const {mesh,anchor} of decals) mesh.visible=world.solidAt(anchor.x,anchor.y,anchor.z);
         for(const {mesh,a,b} of wires) mesh.visible=world.solidAt(a.x,a.y,a.z)&&world.solidAt(b.x,b.y,b.z);
         accumulated=0;

@@ -49,7 +49,7 @@ function loaderCab(material:THREE.Material) {
   const p=new Parts();
   p.box(0,.70,.57,1.45,.38,2.62,dark);
   p.box(0,.94,1.12,1.46,.33,1.54,ochre);
-  p.box(0,1.25,1.24,1.30,.47,1.30,yellow);
+  p.box(0,1.295,1.24,1.30,.38,1.30,yellow);
   p.box(0,1.53,1.29,1.18,.10,1.12,sunny);
   p.box(0,.77,1.93,1.76,.36,.28,iron);
   p.box(0,1.18,1.92,1.00,.35,.028,0x424b46);
@@ -68,7 +68,7 @@ function loaderCab(material:THREE.Material) {
   // Raised operator cab with glazing, four posts, sill, mirrors and work lights.
   p.box(0,1.29,-.08,1.43,.22,1.11,yellow);
   p.box(0,1.51,-.07,1.21,.31,.95,ochre);
-  p.box(0,1.91,-.08,1.16,.49,.83,0x749795);
+  p.box(0,1.8725,-.08,1.16,.415,.83,0x749795);
   p.box(0,2.21,-.08,1.16,.26,.83,0x95b5ab);
   for(const s of [-1,1]){
     p.box(s*.59,2.03,-.46,.105,.96,.105,dark);
@@ -185,10 +185,10 @@ class Diesel {
 }
 
 export class ConstructionTruck {
-  readonly position=new THREE.Vector3(-2.5,0,-9);
+  readonly position=new THREE.Vector3(-5.85,0,12.25);
   driving=false;
   speed=0;
-  facing=Math.PI;
+  facing=0;
   removed=0;
   private readonly chassis=new THREE.Group();
   private readonly front=new THREE.Group();

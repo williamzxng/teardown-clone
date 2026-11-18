@@ -27,8 +27,8 @@ export class Player {
     this.applyView()
   }
   reset(){
-    this.feet.set(-1.4,.34,3)
-    this.yaw=Math.atan2(6.1,6.15)
+    this.feet.set(-4.25,.02,14.2)
+    this.yaw=Math.atan2(this.feet.x+7.5,this.feet.z+3.12)
     this.pitch=-.005
     this.vertical=0
     this.grounded=false

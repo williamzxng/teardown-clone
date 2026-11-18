@@ -1,43 +1,19 @@
 import * as THREE from 'three';
 import { VoxelWorld } from './voxel';
+import { tankProfile, reservoirGeometry, TANK_RADIUS, ORIGINAL_RADIUS, TANK_FLOOR as FLOOR, type TankProfile, type Opening } from './reservoir';
+import { VoxelJet, VoxelPool, type WaterNode } from './water-voxels';
 
-const CELL=.25, FLOOR=7, FULL=9.34, RADIUS=2.25, G=9.8;
+const CELL=.25, FULL=9.34, G=9.8;
 const POOL_STEP=.65, POOL_AREA=POOL_STEP*POOL_STEP, GRID=65;
-const MAX_DROPS=440, MAX_SPRAY=180, MAX_JETS=12, SEGMENTS=24, SIDES=8;
-type Opening={x:number;y:number;z:number;nx:number;ny:number;nz:number;key:number;floor:boolean};
+const MAX_DROPS=440, MAX_SPRAY=180;
 type Outlet={holes:Opening[];x:number;y:number;z:number;vx:number;vy:number;vz:number;rate:number;radius:number;age:number;packetTime:number;pending:number};
 type Drop={x:number;y:number;z:number;vx:number;vy:number;vz:number;volume:number;radius:number;life:number;
   stream?:number; born?:number; width?:number; thick?:number; tx?:number; tz?:number};
 type Wave={x:number;y:number;z:number;age:number;size:number;angle:number};
 type WettedCell=[index:number,volume:number,bed:number,momentumX?:number,momentumZ?:number];
 
-// A joined fan of shallow facets per wet cell. Adjacent fans share the same edge height.
-class PoolSurface extends THREE.Mesh<THREE.BufferGeometry,THREE.MeshPhongMaterial> {
-  count=0;
-  readonly positions=new Float32Array(GRID*GRID*9*3);
-  readonly colors=new Float32Array(this.positions.length);
-  constructor(){
-    const geo=new THREE.BufferGeometry(), indices:number[]=[];
-    for(let i=0;i<GRID*GRID;i++)for(let j=0;j<8;j++)indices.push(i*9,i*9+1+(j+1)%8,i*9+1+j);
-    geo.setIndex(indices);geo.setDrawRange(0,0);
-    super(geo,new THREE.MeshPhongMaterial({vertexColors:true,color:0xffffff,specular:0x9fcac4,shininess:62,transparent:true,opacity:.87,depthWrite:false}));
-    geo.setAttribute('position',new THREE.BufferAttribute(this.positions,3).setUsage(THREE.DynamicDrawUsage));
-    geo.setAttribute('color',new THREE.BufferAttribute(this.colors,3).setUsage(THREE.DynamicDrawUsage));
-    const normals=new Float32Array(this.positions.length);
-    for(let p=1;p<normals.length;p+=3)normals[p]=1;
-    geo.setAttribute('normal',new THREE.BufferAttribute(normals,3));this.frustumCulled=false;
-  }
-  finish(count:number){
-    this.count=count;this.geometry.setDrawRange(0,count*24);
-    for(const name of ['color','position']){
-      const attr=this.geometry.getAttribute(name) as THREE.BufferAttribute;
-      attr.clearUpdateRanges();if(count)attr.addUpdateRange(0,count*27);attr.needsUpdate=true;
-    }
-  }
-}
-
 export interface WaterCheckpoint {
-  version: 1;
+  version: 1; radius?:number;
   volume: number; drained: boolean; elapsed: number; scanTime: number; poolTime: number;
   absent: number[];
   outlets: (Omit<Outlet,'holes'> & {holes:number[]})[];
@@ -45,30 +21,29 @@ export interface WaterCheckpoint {
   ground: WettedCell[]; waves?:Wave[]; trailEnds?:Drop[];
 }
 
-// Cell probes use integer voxel coordinates local to the tank. Connectivity is face/edge-local.
-const offsetKey=(x:number,y:number,z:number)=>x+16+(z+16)*32+(y+1)*1024;
-const inside=(x:number,z:number)=>(x+.5)**2+(z+.5)**2 <= (RADIUS/CELL)**2;
 const cardinal = [[1,0],[-1,0],[0,1],[0,-1]];
-const perimeter = [[-1,-1],[0,-1],[1,-1],[1,0],[1,1],[0,1],[-1,1],[-1,0]];
+
 
 export class WaterTank {
   private readonly root=new THREE.Group();
-  private readonly probes:Opening[]=[];
-  private readonly floorCount:number;
-  private readonly area:number;
+  private profile:TankProfile;
+  private get probes(){return this.profile.probes;}
+  private get floorCount(){return this.profile.floorCount;}
+  private get area(){return this.profile.area;}
+  private roofOpen=false;
   private volume:number;
   private readonly fill:THREE.Mesh;
-  private readonly sheets:PoolSurface;
+  private readonly sheets:VoxelPool;
   private readonly droplets:THREE.InstancedMesh;
   private readonly foam:THREE.InstancedMesh;
-  private readonly jets:THREE.Mesh;
+  private readonly jets:VoxelJet;
+  private fieldTime=0;
+  private readonly occupied=(x:number,y:number,z:number)=>this.world.solidAt(x,y,z);
   private readonly ripples:THREE.Mesh<THREE.BufferGeometry,THREE.MeshBasicMaterial>&{count:number};
   private readonly foamPositions=new Float32Array(48*16*6*3);
   private readonly foamColors=new Float32Array(this.foamPositions.length);
   private readonly waves:Wave[]=[];
   private readonly trailEnds=new Map<number,Drop>();
-  private readonly jetPositions=new Float32Array(MAX_JETS*(SEGMENTS+1)*SIDES*3);
-  private readonly jetColors=new Float32Array(this.jetPositions.length);
   private readonly temp=new THREE.Object3D();
   private readonly tint=new THREE.Color();
   private readonly velocity=new THREE.Vector3();
@@ -76,7 +51,7 @@ export class WaterTank {
   private readonly drops:Drop[]=[];
   private readonly spray:Drop[]=[];
   private readonly pool=new Float64Array(GRID*GRID);
-  private readonly poolSlot=new Int32Array(GRID*GRID).fill(-1);
+
   private readonly bed=new Float32Array(GRID*GRID);
   private readonly delta=new Float64Array(GRID*GRID);
   private readonly momentumX=new Float32Array(GRID*GRID);
@@ -100,44 +75,17 @@ export class WaterTank {
     this.poolOriginX=cx-GRID*POOL_STEP/2;
     this.poolOriginZ=cz-GRID*POOL_STEP/2;
     this.bed.fill(NaN);
-    const tank='water-tower';
-    let floorCells=0,insideCells=0;
-    for(let iz=-9;iz<9;iz++) for(let ix=-9;ix<9;ix++) {
-      if(!inside(ix,iz)) continue;
-      const x=cx+ix*CELL,z=cz+iz*CELL;
-      world.box(x,FLOOR-CELL,z,x+CELL,FLOOR,z+CELL,0x874e3c,'metal',tank);
-      this.probes.push({x:x+.125,y:FLOOR-.125,z:z+.125,nx:0,ny:-1,nz:0,key:offsetKey(ix,-1,iz),floor:true});
-      floorCells++;
-      const outer=cardinal.filter(([dx,dz])=>!inside(ix+dx,iz+dz));
-      if(!outer.length){insideCells++;continue;}
-      const sx=outer.reduce((v,[dx])=>v+dx,0),sz=outer.reduce((v,[,dz])=>v+dz,0),len=Math.hypot(sx,sz);
-      for(let iy=0;iy<10;iy++) {
-        const y=FLOOR+iy*CELL;
-        const gauge=iz>3 && ix>=3 && ix<=4 && iy>=1 && iy<=8;
-        const color=gauge ? 0xaddbd5 : iy===2||iy===8 ? 0x805746 : 0xab674b;
-        world.box(x,y,z,x+CELL,y+CELL,z+CELL,color,gauge?'glass':'metal',tank);
-        this.probes.push({x:x+.125,y:y+.125,z:z+.125,nx:sx/len,ny:0,nz:sz/len,key:offsetKey(ix,iy,iz),floor:false});
-      }
-    }
-    this.floorCount=floorCells;
-    this.area=insideCells*CELL*CELL;
+    this.profile=tankProfile(cx,cz,TANK_RADIUS,world);
     this.volume=this.area*(FULL-FLOOR);
-    // The sloping metal roof and legs remain ordinary damageable town voxels.
-    for(const [y,r,color] of [[9.5,2.5,0x736b57],[9.75,2,0x808674],[10,1.5,0x899080],[10.25,.75,0x909687]]) {
-      for(let iz=-r;iz<r;iz+=CELL) {
-        const span=Math.max(CELL,Math.round(Math.sqrt(Math.max(0,r*r-(iz+.125)**2))*4)/4);
-        world.box(cx-span,y,cz+iz,cx+span,y+CELL,cz+iz+CELL,color,'metal',tank);
-      }
-    }
-    this.fill=new THREE.Mesh(new THREE.CylinderGeometry(2.00,2.00,1,40),new THREE.MeshPhongMaterial({color:0x39969c,emissive:0x083031,shininess:90,transparent:true,opacity:.87,depthWrite:false}));
+    this.fill=new THREE.Mesh(reservoirGeometry(this.profile),new THREE.MeshLambertMaterial({color:0x4d9293,transparent:true,opacity:.92}));
     this.fill.name='Reservoir waterline';
     this.fill.renderOrder=1;
     this.root.add(this.fill);
 
-    this.sheets=new PoolSurface();this.root.add(this.sheets);
+    this.sheets=new VoxelPool(GRID*GRID);this.root.add(this.sheets);
     this.sheets.name='Spreading surface water';this.sheets.receiveShadow=true;
-    this.droplets=new THREE.InstancedMesh(new THREE.IcosahedronGeometry(1,0),new THREE.MeshPhongMaterial({color:0x6cc8ce,shininess:100,transparent:true,opacity:.83,depthWrite:false}),MAX_DROPS);
-    this.foam=new THREE.InstancedMesh(new THREE.IcosahedronGeometry(1,0),new THREE.MeshBasicMaterial({color:0xc0ede4,transparent:true,opacity:.82,depthWrite:false}),MAX_SPRAY);
+    this.droplets=new THREE.InstancedMesh(new THREE.BoxGeometry(1.8,1.8,1.8),new THREE.MeshLambertMaterial({color:0x79b3b4,transparent:true,opacity:.85}),MAX_DROPS);
+    this.foam=new THREE.InstancedMesh(new THREE.BoxGeometry(1.8,1.8,1.8),new THREE.MeshLambertMaterial({color:0xaacdc5,transparent:true,opacity:.83}),MAX_SPRAY);
     this.droplets.name='Airborne water';this.foam.name='Splash spray';
     const rings=new THREE.BufferGeometry();
     rings.setAttribute('position',new THREE.BufferAttribute(this.foamPositions,3).setUsage(THREE.DynamicDrawUsage));
@@ -147,24 +95,14 @@ export class WaterTank {
     for(const mesh of [this.droplets,this.foam]) {
       mesh.count=0;mesh.frustumCulled=false;mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);this.root.add(mesh);
     }
-    const jetGeometry=new THREE.BufferGeometry(),indices:number[]=[];
-    for(let stream=0;stream<MAX_JETS;stream++) for(let row=0;row<SEGMENTS;row++) for(let side=0;side<SIDES;side++) {
-      const a=(stream*(SEGMENTS+1)+row)*SIDES+side,b=(stream*(SEGMENTS+1)+row)*SIDES+(side+1)%SIDES;
-      indices.push(a,b,b+SIDES,a,b+SIDES,a+SIDES);
-    }
-    jetGeometry.setIndex(indices);
-    jetGeometry.setAttribute('position',new THREE.BufferAttribute(this.jetPositions,3).setUsage(THREE.DynamicDrawUsage));
-    jetGeometry.setAttribute('color',new THREE.BufferAttribute(this.jetColors,3).setUsage(THREE.DynamicDrawUsage));
-    jetGeometry.setDrawRange(0,0);
-    this.jets=new THREE.Mesh(jetGeometry,new THREE.MeshBasicMaterial({vertexColors:true,transparent:true,opacity:.73,depthWrite:false}));
-    this.jets.name='Water escaping through tank breaches';this.jets.frustumCulled=false;
+    this.jets=new VoxelJet();
     this.root.add(this.jets);this.scene.add(this.root);this.drawFill();
   }
 
   private drawFill() {
     const height=this.volume/this.area;
-    this.fill.visible=height>.008 && !this.drained;
-    this.fill.position.set(this.cx,FLOOR+height/2,this.cz);this.fill.scale.y=height;
+    this.fill.visible=height>.008 && !this.drained && (this.absent.size>0||this.roofOpen);
+    this.fill.position.set(this.cx,FLOOR,this.cz);this.fill.scale.y=height;
   }
 
   private scanShell() {
@@ -172,12 +110,14 @@ export class WaterTank {
     for(const hole of this.probes) if(!this.world.solidAt(hole.x,hole.y,hole.z)) {
       missing.set(hole.key,hole);if(hole.floor)missingFloor++;
     }
+    const roofOpen=this.profile.interior.some(([ix,iz])=>!this.world.solidAt(this.cx+(ix+.5)*CELL,9.625,this.cz+(iz+.5)*CELL));
+    if(roofOpen!==this.roofOpen){this.roofOpen=roofOpen;this.drawFill();}
     if(missingFloor>this.floorCount*.77) {
       this.emptyPackets();
       // Once most of the base has detached, release the reservoir in a single falling volume.
       const layers=Math.max(1,Math.ceil(this.volume/this.area/.28)),columns=12;
       for(let i=0;i<columns;i++)for(let j=0;j<layers;j++) {
-        const angle=i*2.39996,r=1.72*Math.sqrt((i+.5)/columns),co=Math.cos(angle),si=Math.sin(angle);
+        const angle=i*2.39996,r=(this.profile.radius-.53)*Math.sqrt((i+.5)/columns),co=Math.cos(angle),si=Math.sin(angle);
         const y=FLOOR+(j+.5)/layers*this.volume/this.area;
         this.addDrop(this.cx+co*r,y,this.cz+si*r,co*(.6+r*.30),-.45,si*(.6+r*.30),this.volume/(columns*layers),
           {stream:-200-i,born:this.elapsed-(layers-1-j)*.034,width:.56,thick:.39,tx:-si,tz:co});
@@ -185,7 +125,7 @@ export class WaterTank {
       this.drained=true;this.volume=0;this.outlets=[];this.drawFill();return;
     }
     if(this.absent.size===missing.size && [...missing.keys()].every(k=>this.absent.has(k))) return;
-    this.absent=new Set(missing.keys());
+    this.absent=new Set(missing.keys());this.drawFill();
     const previous=this.outlets;this.emptyPackets();this.outlets=[];this.sections.clear();
     // Cluster neighboring missing cells. Separated holes remain separate outlets.
     for(const seed of missing.values()) {
@@ -439,38 +379,28 @@ export class WaterTank {
     this.drawPool();
   }
 
+  // Small, quantised steps keep the edge and the depth of each street tile legible.
+  private levelAt(i:number){
+    if(i<0||i>=this.pool.length||this.pool[i]<.001*POOL_AREA)return NaN;
+    const depth=this.pool[i]/POOL_AREA;
+    return this.bed[i]+.026+Math.max(.0125,Math.round(depth/.025)*.025);
+  }
+  private tileExtent(i:number){
+    return POOL_STEP*(this.pool[i]<.004*POOL_AREA?.5:this.pool[i]<.012*POOL_AREA?.75:1);
+  }
   private drawPool() {
-    let count=0;this.poolSlot.fill(-1);
-    for(const i of this.wet) {
-      const depth=this.pool[i]/POOL_AREA;
-      if(depth<.001)continue;
-      const cx=this.gridX(i),cz=this.gridZ(i),bed=this.bed[i],level=bed+depth;
-      const value=(x:number,z:number)=>{
-        const idx=i+x+z*GRID;
-        if((i%GRID)+x<0 || (i%GRID)+x>=GRID || idx<0||idx>=this.pool.length||this.pool[idx]<.001*POOL_AREA||Math.abs(this.bed[idx]-bed)>.26)return 0;
-        return this.bed[idx]+this.pool[idx]/POOL_AREA+.001;
-      };
-      const write=(node:number,x:number,z:number,y:number,edge:number)=>{
-        const at=(count*9+node)*3,a=this.sheets.positions,c=this.sheets.colors;
-        const speed=Math.min(1,Math.hypot(this.momentumX[i],this.momentumZ[i])/Math.max(.001,this.pool[i]));
-        const wave=Math.sin(x*2.4+z*3.5-this.elapsed*4.8)*(.002+.004*speed);
-        a[at]=x;a[at+1]=Math.max(bed+.002,y+wave)+.027;a[at+2]=z;
-        const shallows=1/(1+depth*4.8), glint=.015*Math.sin(x*1.8+z*.75-this.elapsed*.8)+.017*speed;
-        c[at]=.045+.065*shallows+edge*.018+glint;c[at+1]=.235+.155*shallows+edge*.035+glint;c[at+2]=.278+.116*shallows+edge*.028+glint;
-      };
-      write(0,cx,cz,level,0);
-      for(let k=0;k<8;k++) {
-        const [dx,dz]=perimeter[k],adjacentX=dx?value(dx,0):0,adjacentZ=dz?value(0,dz):0,across=dx&&dz?value(dx,dz):0;
-        const neighbors=Number(!!adjacentX)+Number(!!adjacentZ)+Number(!!across);
-        const avg=(level+adjacentX+adjacentZ+across)/(1+neighbors);
-        const extent=neighbors?1:Math.min(1,Math.sqrt(depth/.016))*(dx&&dz?.65:.90);
-        const shoreline=dx&&dz ? neighbors<3 : !neighbors;
-        const y=shoreline?bed+Math.max(.002,(avg-bed)*(neighbors?.64:.16)):avg;
-        write(k+1,cx+dx*POOL_STEP*.5*extent,cz+dz*POOL_STEP*.5*extent,y,shoreline?1:0);
-      }
-      this.poolSlot[i]=count++;
+    this.sheets.begin();
+    for(const i of this.wet){
+      const top=this.levelAt(i);if(!Number.isFinite(top))continue;
+      const bed=this.bed[i]+.026,extent=this.tileExtent(i),ix=i%GRID;
+      const neighbors=[ix===GRID-1?-1:i+1,ix===0?-1:i-1,i+GRID,i-GRID].map(next=>{
+        const level=this.levelAt(next);
+        return extent===POOL_STEP&&next>=0&&this.tileExtent(next)===POOL_STEP&&Number.isFinite(level)?level:bed;
+      });
+      const shade=.93+Math.sin(i*7.23)*.028+.055/(1+this.pool[i]/POOL_AREA*5);
+      this.sheets.addTile(this.gridX(i),this.gridZ(i),extent,bed,top,neighbors,shade);
     }
-    this.sheets.finish(count);
+    this.sheets.finish();
   }
 
   private drawDrops(list:Drop[],mesh:THREE.InstancedMesh,isSpray:boolean) {
@@ -480,17 +410,16 @@ export class WaterTank {
       this.temp.quaternion.setFromUnitVectors(this.up,this.velocity.multiplyScalar(1/Math.max(.01,speed)));
       const r=d.radius*(isSpray?Math.min(1,d.life*6):d.stream===undefined?1:.15);
       const edge=isSpray&&d.stream!==undefined;
-      this.temp.scale.set(r,r*(1+Math.min(edge?4.5:2.5,speed*(edge?.38:.15))),r);this.temp.updateMatrix();mesh.setMatrixAt(i,this.temp.matrix);
+      this.temp.scale.set(r,r*(1+Math.min(edge?1.6:1.15,speed*.13)),r);this.temp.updateMatrix();mesh.setMatrixAt(i,this.temp.matrix);
       if(isSpray){this.tint.setHex(edge?0x98c9c6:0xffffff);mesh.setColorAt(i,this.tint);}
     });
     mesh.count=list.length;mesh.instanceMatrix.needsUpdate=true;if(isSpray&&mesh.instanceColor)mesh.instanceColor.needsUpdate=true;
   }
 
   private drawJets() {
-    // Air parcels are the control points of each ribbon. The tail keeps falling after
-    // a breach dries up, and the visible path bends against the same walls as the water.
-    type Node=Pick<Drop,'x'|'y'|'z'|'vx'|'vy'|'vz'|'born'|'width'|'thick'|'tx'|'tz'|'radius'>;
-    const streams=new Map<number,Node[]>();
+    // Deposit connected parcel trails into the quarter-metre grid, retaining their velocity.
+    this.jets.begin();
+    const streams=new Map<number,WaterNode[]>();
     for(const d of this.drops)if(d.stream!==undefined){
       let trail=streams.get(d.stream);if(!trail){trail=[];streams.set(d.stream,trail);}trail.push(d);
     }
@@ -499,45 +428,32 @@ export class WaterTank {
       if(trail)trail.push({x:o.x,y:o.y,z:o.z,vx:o.vx,vy:o.vy,vz:o.vz,radius:o.radius,born:this.elapsed+.0001,...this.sections.get(key)});
     }
     for(const [key,end] of this.trailEnds)streams.get(key)?.push(end);
-    const strong=[...streams.values()].filter(trail=>trail.length>1).sort((a,b)=>(b[0].width??b[0].radius)*b.length-(a[0].width??a[0].radius)*a.length).slice(0,MAX_JETS);
-    strong.forEach((trail,i)=>{
-      trail.sort((a,b)=>(b.born??0)-(a.born??0));
-      for(let row=0;row<=SEGMENTS;row++) {
-        const at=row/SEGMENTS*(trail.length-1),a=trail[Math.floor(at)],b=trail[Math.min(trail.length-1,Math.floor(at)+1)],f=at-Math.floor(at);
-        const mix=(start:number,end:number)=>start+(end-start)*f;
-        const x=mix(a.x,b.x),y=mix(a.y,b.y),z=mix(a.z,b.z),vx=mix(a.vx,b.vx),vy=mix(a.vy,b.vy),vz=mix(a.vz,b.vz);
-        const nx=a.tx??1,nz=a.tz??0,speed=Math.max(.01,Math.hypot(vx,vy,vz));
-        const bx=vy*nz/speed,by=(vz*nx-vx*nz)/speed,bz=-vy*nx/speed;
-        const time=this.elapsed-mix(a.born??this.elapsed,b.born??this.elapsed);
-        const width=mix(a.width??a.radius,b.width??b.radius)*(1+Math.min(.22,time*.16));
-        const thick=mix(a.thick??a.radius,b.thick??b.radius)/(1+Math.min(1.1,time*.75));
-        for(let side=0;side<SIDES;side++) {
-          const idx=((i*(SEGMENTS+1)+row)*SIDES+side)*3;
-          const angle=side/SIDES*2*Math.PI,rill=Math.sin(time*13-this.elapsed*5+side*.86);
-          const edgeFlutter=Math.min(.16,Math.max(0,time-.34)*.22)*Math.sin(row*.95-this.elapsed*8+side*.48);
-          const cc=Math.cos(angle)*width*(.98+.025*rill+edgeFlutter),ss=Math.sin(angle)*thick*(.95+.065*rill);
-          let ox=nx*cc+bx*ss,oy=by*ss,oz=nz*cc+bz*ss;
-          for(let retry=0;retry<4 && this.world.solidAt(x+ox,y+oy,z+oz);retry++){ox*=.4;oy*=.4;oz*=.4;}
-          this.jetPositions[idx]=x+ox;this.jetPositions[idx+1]=Math.max(.035,y+oy);this.jetPositions[idx+2]=z+oz;
-          const glint=Math.pow(Math.max(0,Math.cos(angle-.9+.32*Math.sin(time*13+this.elapsed*3))),4), ripple=.5+.5*rill;
-          this.jetColors[idx]=.035+.31*glint+.035*ripple;this.jetColors[idx+1]=.25+.32*glint+.080*ripple;this.jetColors[idx+2]=.32+.32*glint+.078*ripple;
-        }
-      }
-    });
-    this.jets.geometry.setDrawRange(0,strong.length*SEGMENTS*SIDES*6);
-    this.jets.geometry.attributes.position.needsUpdate=true;this.jets.geometry.attributes.color.needsUpdate=true;
+    const bySize=[...streams.values()].sort((a,b)=>(b[0].width??b[0].radius)*b.length-(a[0].width??a[0].radius)*a.length);
+    for(const trail of bySize){trail.sort((a,b)=>(b.born??0)-(a.born??0));this.jets.addTrail(trail,this.occupied);}
+    for(const d of this.drops)if(d.stream===undefined)this.jets.addTrail([d],this.occupied);
+    this.jets.finish(this.elapsed);
   }
 
   private surfaceAt(x:number,z:number){
-    const slot=this.poolSlot[this.gridIndex(x,z)];if(slot<0)return NaN;
-    const p=this.sheets.positions,c=slot*27,fx=x-p[c],fz=z-p[c+2];
-    for(let s=0;s<8;s++) {
-      const a=c+(s+1)*3,b=c+((s+1)%8+1)*3,ax=p[a]-p[c],az=p[a+2]-p[c+2],bx=p[b]-p[c],bz=p[b+2]-p[c+2];
-      const det=ax*bz-az*bx;if(Math.abs(det)<1e-8)continue;
-      const u=(fx*bz-fz*bx)/det,v=(ax*fz-az*fx)/det;
-      if(u>=-.0001&&v>=-.0001&&u+v<=1.0001)return p[c+1]+(p[a+1]-p[c+1])*u+(p[b+1]-p[c+1])*v;
-    }
-    return NaN;
+    if(x<this.poolOriginX||z<this.poolOriginZ||x>=this.poolOriginX+GRID*POOL_STEP||z>=this.poolOriginZ+GRID*POOL_STEP)return NaN;
+    const i=this.gridIndex(x,z),extent=this.tileExtent(i)/2;
+    if(Math.abs(x-this.gridX(i))>extent||Math.abs(z-this.gridZ(i))>extent)return NaN;
+    return this.levelAt(i);
+  }
+
+  get hasFlow(){return this.drops.length>0||this.wet.size>0||this.jets.geometry.drawRange.count>0;}
+
+  /** Fills a reusable vector with local water velocity. Returns surface immersion or jet thickness in metres. */
+  sampleFlow(x:number,y:number,z:number,out:THREE.Vector3):number{
+    out.set(0,0,0);
+    if(!this.hasFlow || x<this.poolOriginX || z<this.poolOriginZ || x>=this.poolOriginX+GRID*POOL_STEP || z>=this.poolOriginZ+GRID*POOL_STEP)return 0;
+    const jet=this.jets.sample(x,y,z,out);if(jet>0)return jet;
+    const i=this.gridIndex(x,z),mass=this.pool[i];
+    if(mass<.001*POOL_AREA || y<this.bed[i]-.065)return 0;
+    const depth=this.surfaceAt(x,z)-y;
+    if(!(depth>0))return 0;
+    out.set(this.momentumX[i]/mass,0,this.momentumZ[i]/mass);
+    return depth;
   }
 
   private drawWaves(dt:number){
@@ -546,20 +462,14 @@ export class WaterTank {
       const w=this.waves[i];w.age+=dt;
       if(w.age>=.95){this.waves.splice(i,1);continue;}
       const size=w.size*(.19+w.age*1.26);
-      let previous:[number,number,number,number,number,number]|undefined;
-      for(let seg=0;seg<=16;seg++){
-        const a=w.angle+seg/16*1.60*Math.PI,dx=Math.cos(a)*size, dz=Math.sin(a)*size*.83;
-        const ox=w.x+dx,oz=w.z+dz,ix=w.x+dx*.86,iz=w.z+dz*.86;
-        const outer=this.surfaceAt(ox,oz),inner=this.surfaceAt(ix,iz);
-        if(!Number.isFinite(outer)||!Number.isFinite(inner)){previous=undefined;continue;}
-        const cur:[number,number,number,number,number,number]=[ox,outer+.012,oz,ix,inner+.012,iz];
-        if(previous){
-          for(const [point,offset] of [[previous,0],[cur,0],[cur,3],[previous,0],[cur,3],[previous,3]] as const){
-            const at=vertices++*3;this.foamPositions[at]=point[offset];this.foamPositions[at+1]=point[offset+1];this.foamPositions[at+2]=point[offset+2];
-            this.foamColors[at]=.68-.49*w.age;this.foamColors[at+1]=.94-.43*w.age;this.foamColors[at+2]=.91-.40*w.age;
-          }
+      for(let n=0;n<8;n++){
+        const a=w.angle+n*.73, x=Math.round((w.x+Math.cos(a)*size)*12)/12,z=Math.round((w.z+Math.sin(a)*size*.83)*12)/12;
+        const y=this.surfaceAt(x,z);if(!Number.isFinite(y))continue;
+        const r=.045*(1-.52*w.age);
+        for(const [dx,dz] of [[-1,-1],[-1,1],[1,1],[-1,-1],[1,1],[1,-1]]){
+          const at=vertices++*3;this.foamPositions[at]=x+dx*r;this.foamPositions[at+1]=y+.01;this.foamPositions[at+2]=z+dz*r;
+          this.foamColors[at]=.57-.39*w.age;this.foamColors[at+1]=.78-.36*w.age;this.foamColors[at+2]=.74-.32*w.age;
         }
-        previous=cur;
       }
     }
     this.ripples.count=this.waves.length;this.ripples.geometry.setDrawRange(0,vertices);
@@ -579,14 +489,17 @@ export class WaterTank {
     if(this.drops.length||this.spray.length||this.foam.count||this.droplets.count) {
       this.moveDrops(dt);this.drawDrops(this.drops,this.droplets,false);this.drawDrops(this.spray,this.foam,true);
     }
-    if(this.drops.length||this.outlets.length||this.jets.geometry.drawRange.count)this.drawJets();
+    this.fieldTime+=dt;
+    if((this.fieldTime>=1/24||dt===0)&&(this.drops.length||this.jets.geometry.drawRange.count)){
+      this.fieldTime=0;this.drawJets();
+    }
     if(this.wet.size){this.poolTime+=dt;if(this.poolTime>=.09){this.poolTime=0;this.spread();}}
     if(this.waves.length||this.ripples.count)this.drawWaves(dt);
   }
 
   captureCheckpoint(): WaterCheckpoint {
     return {
-      version:1,volume:this.volume,drained:this.drained,elapsed:this.elapsed,scanTime:this.scanTime,poolTime:this.poolTime,
+      version:1,radius:this.profile.radius,volume:this.volume,drained:this.drained,elapsed:this.elapsed,scanTime:this.scanTime,poolTime:this.poolTime,
       absent:[...this.absent],outlets:this.outlets.map(o=>({...o,holes:o.holes.map(h=>h.key)})),
       drops:this.drops.map(d=>({...d})),spray:this.spray.map(d=>({...d})),
       ground:[...this.wet].map(i=>[i,this.pool[i],this.bed[i],this.momentumX[i],this.momentumZ[i]]),
@@ -596,25 +509,30 @@ export class WaterTank {
 
   restoreCheckpoint(saved: WaterCheckpoint) {
     const invalid=()=>{throw new Error('The water checkpoint is incompatible or damaged.');};
-    const openings=new Map(this.probes.map(h=>[h.key,h]));
+    const radius=saved?.radius??ORIGINAL_RADIUS;
+    if(radius!==TANK_RADIUS && radius!==ORIGINAL_RADIUS)invalid();
+    const profile=radius===this.profile.radius?this.profile:tankProfile(this.cx,this.cz,radius);
+    const openings=new Map(profile.probes.map(h=>[h.key,h]));
     if(saved?.version!==1 || ![saved.volume,saved.elapsed,saved.scanTime,saved.poolTime].every(Number.isFinite) ||
-       saved.volume<0 || saved.volume>this.area*(FULL-FLOOR)+.001 || typeof saved.drained!=='boolean' ||
-       !Array.isArray(saved.absent) || saved.absent.length>this.probes.length || !saved.absent.every(k=>openings.has(k)) ||
-       !Array.isArray(saved.outlets) || saved.outlets.length>this.probes.length ||
+       saved.volume<0 || saved.volume>profile.area*(FULL-FLOOR)+.001 || typeof saved.drained!=='boolean' ||
+       !Array.isArray(saved.absent) || saved.absent.length>profile.probes.length || !saved.absent.every(k=>openings.has(k)) ||
+       !Array.isArray(saved.outlets) || saved.outlets.length>profile.probes.length ||
        !Array.isArray(saved.drops) || saved.drops.length>MAX_DROPS || !Array.isArray(saved.spray) || saved.spray.length>MAX_SPRAY ||
        !Array.isArray(saved.ground) || saved.ground.length>this.pool.length ||
        (saved.waves!==undefined&&(!Array.isArray(saved.waves)||saved.waves.length>48)) ||
        (saved.trailEnds!==undefined&&(!Array.isArray(saved.trailEnds)||saved.trailEnds.length>64)))invalid();
     const outlets=saved.outlets.map(o=>{
       if(!o || ![o.x,o.y,o.z,o.vx,o.vy,o.vz,o.rate,o.radius,o.age,o.packetTime,o.pending].every(Number.isFinite) ||
-         !Array.isArray(o.holes) || !o.holes.length || o.holes.length>this.probes.length || !o.holes.every(k=>openings.has(k)) || o.pending<0 || o.radius<0)invalid();
+         !Array.isArray(o.holes) || !o.holes.length || o.holes.length>profile.probes.length || !o.holes.every(k=>openings.has(k)) || o.pending<0 || o.radius<0)invalid();
       return {...o,holes:o.holes.map(k=>openings.get(k)!)};
     });
     for(const d of [...saved.drops,...saved.spray,...(saved.trailEnds??[])])if(!d||![d.x,d.y,d.z,d.vx,d.vy,d.vz,d.volume,d.radius,d.life].every(Number.isFinite)||
       d.volume<0||d.radius<0||[d.born,d.width,d.thick,d.tx,d.tz].some(v=>v!==undefined&&!Number.isFinite(v))||(d.stream!==undefined&&!Number.isInteger(d.stream)))invalid();
     for(const w of saved.waves??[])if(!w||![w.x,w.y,w.z,w.age,w.size,w.angle].every(Number.isFinite)||w.size<=0||w.age<0)invalid();
     for(const [i,volume,bed,px=0,pz=0] of saved.ground)if(!Number.isInteger(i)||i<0||i>=this.pool.length||!Number.isFinite(volume)||volume<0||![bed,px,pz].every(Number.isFinite))invalid();
-    this.volume=saved.volume;this.drained=saved.drained;this.elapsed=saved.elapsed;this.scanTime=saved.scanTime;this.poolTime=saved.poolTime;
+    if(profile!==this.profile){this.fill.geometry.dispose();this.fill.geometry=reservoirGeometry(profile);this.profile=profile;}
+    this.roofOpen=this.profile.interior.some(([ix,iz])=>!this.world.solidAt(this.cx+(ix+.5)*CELL,9.625,this.cz+(iz+.5)*CELL));
+    this.fieldTime=0;this.volume=saved.volume;this.drained=saved.drained;this.elapsed=saved.elapsed;this.scanTime=saved.scanTime;this.poolTime=saved.poolTime;
     this.outlets=outlets;this.absent=new Set(saved.absent);
     this.sections.clear();for(const o of outlets)this.calculateFlow({...o},FLOOR+this.volume/this.area);
     this.drops.length=0;this.drops.push(...saved.drops.map(d=>({...d})));

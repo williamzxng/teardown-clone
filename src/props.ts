@@ -15,6 +15,7 @@ const triple=(v:THREE.Euler|THREE.Vector3):Triple=>[v.x,v.y,v.z];
 // A plate's raised lip is above the well where the next piece of tableware sits.
 const nestingDepth=(below:PropKind,above:PropKind)=>
   below==='plate' && (above==='plate'||above==='mug'||above==='bowl') ? .031 : 0;
+const isSheet=(kind:PropKind)=>kind==='loose-page'||kind==='newspaper';
 
 /** Tableware and book bindings are smaller than the structural grid. */
 export class BreakableProps {
@@ -28,6 +29,7 @@ export class BreakableProps {
   private offset=new THREE.Vector3();
   private extents=new THREE.Vector3();
   private lower=new THREE.Vector3();
+  private current=new THREE.Vector3();
   private supportTimer=0;
 
   constructor(private world:VoxelWorld,private scene:THREE.Scene,layout:Setting[]) {
@@ -134,11 +136,45 @@ export class BreakableProps {
   }
   private supported(b:Body){
     const p=b.position,bottom=p.y-this.models[b.kind].half.y;
+    if(bottom<=.015||this.world.solidAt(p.x,bottom-.015,p.z))return true;
+    if(isSheet(b.kind)&&this.world.waterFlow&&this.world.hasWaterFlow?.()!==false){
+      const immersion=this.world.waterFlow(p.x,bottom-.035,p.z,this.current);
+      if(immersion>0&&Math.abs(this.current.y)<.3&&Math.abs(immersion-.030)<.012)return true;
+    }
     return bottom-this.restingHeight(b,p.x,p.z,bottom+.018,bottom-.022)<.023;
   }
-  private move(b:Body,dt:number){
+  private followWater(b:Body,dt:number){
+    const p=b.position,v=b.velocity,model=this.models[b.kind];
+    const probe=p.y-model.half.y-.035;
+    const immersion=this.world.waterFlow!(p.x,probe,p.z,this.current);
+    if(immersion<=0)return false;
+    const sheet=isSheet(b.kind);
+    const paper=model.material==='paper';
+    const jet=Math.abs(this.current.y)>.3;
+    const speed=this.current.length();
+    const floatHeight=probe+immersion+model.half.y+.005;
+    if(!sheet && speed<(paper?.24:.7))return false;
+    if(b.asleep && speed<.08 && (!sheet||Math.abs(floatHeight-p.y)<.012))return false;
+    if(sheet&&!jet&&speed<.055&&Math.abs(floatHeight-p.y)<.004&&v.lengthSq()<.004){
+      v.set(0,0,0);b.spin.set(0,0,0);b.asleep=true;return false;
+    }
+    b.asleep=false;
+    const coupling=1-Math.exp(-dt*(sheet?9:paper?3:1.6));
+    v.x+=(this.current.x-v.x)*coupling;
+    v.z+=(this.current.z-v.z)*coupling;
+    if(jet)v.y+=(this.current.y-v.y)*coupling;
+    else if(sheet){
+      const rise=THREE.MathUtils.clamp((floatHeight-p.y)*11,-1.5,2.8);
+      v.y+=(rise-v.y)*(1-Math.exp(-dt*13));
+      const leveling=Math.exp(-dt*6);
+      b.rotation.x*=leveling;b.rotation.z*=leveling;b.spin.x*=leveling;b.spin.z*=leveling;
+    }
+    b.spin.y+=(THREE.MathUtils.clamp(this.current.x*.31-this.current.z*.22,-2,2)-b.spin.y)*coupling;
+    return sheet&&!jet;
+  }
+  private move(b:Body,dt:number,afloat:boolean){
     const p=b.position,v=b.velocity,half=this.models[b.kind].half,bottom=p.y-half.y;
-    v.y=Math.max(-20,v.y-12*dt);
+    if(!afloat)v.y=Math.max(-20,v.y-12*dt);
     const x=p.x+v.x*dt,z=p.z+v.z*dt;
     if(this.world.solidAt(x,p.y,p.z))v.x*=-.35;else p.x=x;
     if(this.world.solidAt(p.x,p.y,z))v.z*=-.35;else p.z=z;
@@ -162,32 +198,39 @@ export class BreakableProps {
     this.supportTimer-=dt;
     const check=this.supportTimer<=0;
     if(check)this.supportTimer=.13;
+    const wet=!!this.world.waterFlow && this.world.hasWaterFlow?.()!==false;
     for(const b of this.bodies){
-      if(b.broken)continue;
+      if(b.broken||(b.asleep&&!check))continue;
       if(b.asleep && check && !this.supported(b)){b.asleep=false;b.spin.x=.85;b.spin.z=-.6;}
-      if(b.asleep)continue;
+      if(b.asleep&&!wet)continue;
       const steps=Math.max(1,Math.ceil(dt/.016));
-      for(let i=0;i<steps&&!b.asleep&&!b.broken;i++)this.move(b,dt/steps);
-      this.pose(b);
+      let moved=false;
+      for(let i=0;i<steps&&!b.broken;i++){
+        const delta=dt/steps,afloat=wet&&this.followWater(b,delta);
+        if(b.asleep)break;
+        this.move(b,delta,afloat);moved=true;
+      }
+      if(moved)this.pose(b);
     }
   }
   saveState():SavedBody[]{
     return this.bodies.map(b=>({position:triple(b.position),rotation:triple(b.rotation),velocity:triple(b.velocity),
       spin:triple(b.spin),broken:b.broken,asleep:b.asleep}));
   }
-  restoreState(saved:SavedBody[]){
+  restoreState(saved:SavedBody[],legacy=false){
     const isTriple=(v:unknown)=>Array.isArray(v)&&v.length===3&&v.every(Number.isFinite);
-    if(!Array.isArray(saved)||saved.length!==this.bodies.length||!saved.every(s=>s
+    if(!Array.isArray(saved)||(saved.length!==this.bodies.length&&!(legacy&&saved.length===64))||!saved.every(s=>s
       &&[s.position,s.rotation,s.velocity,s.spin].every(isTriple)
       &&typeof s.broken==='boolean'&&typeof s.asleep==='boolean'))throw Error('Invalid prop checkpoint');
-    this.bodies.forEach((b,i)=>{
-      const s=saved[i];
+    saved.forEach((s,i)=>{
+      const b=this.bodies[i];
       b.position.fromArray(s.position);b.rotation.set(...s.rotation);b.velocity.fromArray(s.velocity);b.spin.fromArray(s.spin);
       b.broken=s.broken;b.asleep=s.asleep;this.pose(b);
     });
+    if(legacy)this.fitLegacyTown(saved.length);
   }
-  fitLegacyTown(){
-    for(const b of this.bodies){
+  fitLegacyTown(start=0){
+    for(const b of this.bodies.slice(start)){
       if(!this.supported(b)||this.world.solidAt(b.position.x,b.position.y,b.position.z)){b.broken=true;this.pose(b);}
     }
   }

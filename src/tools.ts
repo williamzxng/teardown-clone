@@ -321,8 +321,8 @@ type Charge = {
   mesh: THREE.Mesh; lamp: THREE.Mesh; velocity: THREE.Vector3; age: number; spin: number; resting: boolean;
 };
 export const ToolSlot = {Sledgehammer: 0, Pistol: 1, Shotgun: 2, RPG: 3, TNT: 4} as const;
-const cooldowns = [.40, .16, .48, .63, .33];
-const animationTimes = [.37, .16, .31, .39, .33];
+const cooldowns = [.40, .34, .48, .63, .33];
+const animationTimes = [.37, .23, .31, .39, .33];
 interface EquipmentCheckpoint {
   cooldown: number; seed: number;
   rockets: {position: number[]; direction: number[]; age: number; trail: number}[];

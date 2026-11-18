@@ -5,6 +5,7 @@ import {buildTown} from './town'
 import {Toolbelt,ToolSlot} from './tools'
 import {Player} from './player'
 import {ConstructionTruck} from './truck'
+import {TownShadows} from './lighting'
 import {CheckpointStore} from './checkpoint'
 import {icon, mountInventory, markEquipped, toolNames} from './interface'
 
@@ -13,7 +14,7 @@ const canvas=el<HTMLCanvasElement>('world')
 type Mode='title'|'playing'|'paused'
 type Town=ReturnType<typeof buildTown>
 type GameCheckpoint={
-  version:1|2
+  version:1|2|3
   world:ReturnType<VoxelWorld['captureCheckpoint']>
   water:ReturnType<Town['water']['captureCheckpoint']>
   bell:ReturnType<Town['getBellState']>
@@ -27,10 +28,8 @@ type GameCheckpoint={
 
 function launch(){
   const renderer=new THREE.WebGLRenderer({canvas,antialias:true,powerPreference:'high-performance'})
-  renderer.setPixelRatio(Math.min(devicePixelRatio,1.6))
   renderer.shadowMap.enabled=true
   renderer.shadowMap.type=THREE.PCFSoftShadowMap
-  renderer.shadowMap.autoUpdate=false
   const scene=new THREE.Scene()
   scene.background=new THREE.Color(0xafced6)
   scene.fog=new THREE.FogExp2(0xb6c8c5,.012)
@@ -41,11 +40,12 @@ function launch(){
   sun.position.set(16,35,28)
   sun.target.position.set(-3,0,-8)
   sun.castShadow=true
-  Object.assign(sun.shadow.camera,{left:-37,right:37,top:36,bottom:-36,near:.5,far:105})
+  Object.assign(sun.shadow.camera,{left:-48,right:48,top:44,bottom:-44,near:.5,far:120})
   sun.shadow.mapSize.set(2048,2048)
   sun.shadow.normalBias=.018
   sun.shadow.bias=-.00022
   scene.add(sun,sun.target)
+  const shadows=new TownShadows(renderer,scene,sun)
   const ground=new THREE.Mesh(new THREE.PlaneGeometry(310,310),new THREE.MeshLambertMaterial({color:0x939a72}))
   ground.rotation.x=-Math.PI/2
   ground.position.y=-.013
@@ -103,16 +103,16 @@ function launch(){
   const touchFire=document.querySelector<HTMLButtonElement>('[data-action="fire"]')!
   const touchRing=document.querySelector<HTMLButtonElement>('[data-action="interact"]')!
   const touchDetonate=document.querySelector<HTMLButtonElement>('[data-action="detonate"]')!
-  let redraw=true,shadowTime=0,shadowDelay=0,lastRemoval=0
+  let redraw=true
   const isTouch=matchMedia('(pointer:coarse)').matches
   const marker=el('loader-marker'),range=el('loader-range'),projected=new THREE.Vector3()
   const noDriveInput={forward:0,steer:0,brake:false}
   let previousSpeed=-1
 
-  function setUpTown(){
+  function setUpTown(legacyRestore=false){
     if(belt){belt.dispose();truck.dispose();town.dispose();world.dispose()}
     world=new VoxelWorld(scene)
-    town=buildTown(world,scene)
+    town=buildTown(world,scene,legacyRestore)
     world.flush()
     truck=new ConstructionTruck(scene,world)
     truck.setMuted(muted)
@@ -126,9 +126,7 @@ function launch(){
     select(0)
     el('job-copy').textContent='Install a walk-up window.'
     previousCharges=-1
-    lastRemoval=0
-    shadowTime=0
-    renderer.shadowMap.needsUpdate=true
+    shadows.invalidate()
   }
   function select(i:number){
     if(truck?.driving)return
@@ -146,8 +144,15 @@ function launch(){
     camera.updateProjectionMatrix()
     camera.updateMatrixWorld()
   }
+  let quality=1,frameTotal=0,frameCount=0,fastWindows=0
+  function adjustPixelRatio(){
+    // Keep high-DPI fullscreen and touch displays within the same pixel budget.
+    const native=Math.min(devicePixelRatio,1.6,Math.sqrt(2_100_000/(innerWidth*innerHeight)))
+    renderer.setPixelRatio(native*quality)
+  }
   function resize(){
     redraw=true
+    adjustPixelRatio()
     renderer.setSize(innerWidth,innerHeight,false)
     camera.aspect=innerWidth/innerHeight
     if(mode==='title')titleView()
@@ -189,17 +194,18 @@ function launch(){
     el<HTMLButtonElement>('quick-load').disabled=!hasSave||checkpointBusy
   }
   function capture():GameCheckpoint{
-    return {version:2,world:world.captureCheckpoint(),water:town.water.captureCheckpoint(),bell:town.getBellState(),props:town.props.saveState(),
+    return {version:3,world:world.captureCheckpoint(),water:town.water.captureCheckpoint(),bell:town.getBellState(),props:town.props.saveState(),
       truck:truck.saveState(),player:player.saveState(),equipment:belt.saveState(),approved,selected}
   }
   function applyCheckpoint(data:GameCheckpoint){
     const previousSlots=[ToolSlot.Sledgehammer,ToolSlot.Shotgun,ToolSlot.RPG,ToolSlot.TNT,ToolSlot.Pistol,ToolSlot.Pistol,ToolSlot.Sledgehammer]
     const slot=data.version===1?previousSlots[data.selected]:data.selected
-    if((data.version!==1&&data.version!==2)||!Number.isInteger(slot)||!toolNames[slot])throw Error('Unknown checkpoint')
-    setUpTown()
+    if(![1,2,3].includes(data.version)||!Number.isInteger(slot)||!toolNames[slot])throw Error('Unknown checkpoint')
+    setUpTown(data.version<3)
     world.restoreCheckpoint(data.world)
+    if(data.version<3){town.restoreDistrict();world.flush()}
     town.water.restoreCheckpoint(data.water)
-    if(data.version===2&&data.props)town.props.restoreState(data.props)
+    if(data.version>=2&&data.props)town.props.restoreState(data.props,data.version===2)
     else town.props.fitLegacyTown()
     town.setBellState(data.bell)
     town.update(0)
@@ -212,7 +218,8 @@ function launch(){
     hasOpened=true
     previousCharges=-1
     el('job-copy').textContent=approved?'Window approved.':'Install a walk-up window.'
-    redraw=renderer.shadowMap.needsUpdate=true
+    redraw=true
+    shadows.invalidate()
   }
   async function quickSave(){
     if(checkpointBusy||mode==='title')return
@@ -443,9 +450,20 @@ function launch(){
   })
   let last=performance.now(),lastHint=''
   function frame(now:number){
-    const dt=Math.min(.065,Math.max(0,(now-last)/1000))
+    const elapsed=Math.max(0,(now-last)/1000)
+    const dt=Math.min(.065,elapsed)
     last=now
     if(mode==='playing'){
+      if(elapsed<.35){
+        frameTotal+=elapsed;frameCount++
+        if(frameTotal>=1.5){
+          const average=frameTotal/frameCount
+          fastWindows=average<.019?fastWindows+1:0
+          const next=average>.032?Math.max(.65,quality-.12):fastWindows>=3?Math.min(1,quality+.08):quality
+          if(next!==quality){quality=next;adjustPixelRatio();fastWindows=0}
+          frameTotal=frameCount=0
+        }
+      }
       const side=Number(held.has('KeyD')||held.has('ArrowRight'))-Number(held.has('KeyA')||held.has('ArrowLeft'))+touchX
       const forward=Number(held.has('KeyW')||held.has('ArrowUp'))-Number(held.has('KeyS')||held.has('ArrowDown'))+touchForward
       if(truck.driving){
@@ -454,7 +472,6 @@ function launch(){
         if(speed!==previousSpeed){el('driver-speed').textContent=String(speed);previousSpeed=speed}
         const gear=truck.speed<-.1?'R':truck.speed>.1?'D':'N'
         if(el('gear').textContent!==gear)el('gear').textContent=gear
-        shadowTime=Math.max(shadowTime,.15)
       }else{
         truck.update(dt,noDriveInput,camera)
         player.update(dt,side,forward,jumpQueued,held.has('ShiftLeft')||held.has('ShiftRight'))
@@ -465,12 +482,6 @@ function launch(){
       world.update(dt)
       if(Math.abs(truck.speed)>.65)town.props.hitByVehicle(truck)
       town.update(dt)
-      const removal=belt.removed+truck.removed
-      if(removal!==lastRemoval){shadowTime=3;shadowDelay=0;lastRemoval=removal}
-      if(shadowTime>0){
-        shadowTime-=dt;shadowDelay-=dt
-        if(shadowDelay<=0){renderer.shadowMap.needsUpdate=true;shadowDelay=.09}
-      }
       if(previousCharges!==belt.charges){
         markEquipped(selected,belt.charges)
         touchDetonate.hidden=belt.charges===0
@@ -504,6 +515,7 @@ function launch(){
     }
     if(noticeTime>0){noticeTime-=dt;if(noticeTime<=0)el('notice').style.display='none'}
     if(mode==='playing'||redraw){
+      shadows.update(world.geometryRevision)
       renderer.render(scene,camera)
       redraw=false
     }

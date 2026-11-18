@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 
-export type PropKind = 'red-book' | 'blue-book' | 'green-book' | 'plate' | 'bowl' | 'mug';
+export type PropKind = 'red-book' | 'blue-book' | 'green-book' | 'plate' | 'bowl' | 'mug' | 'loose-page' | 'newspaper';
 export interface PropModel {
   geometry: THREE.BufferGeometry;
   material: 'paper' | 'ceramic';
@@ -188,11 +188,40 @@ function dinerMug(){
   return m.finish('ceramic',cream,teal);
 }
 
+function printing(folded:boolean){
+  const m=new Model(),cream=folded?0xd6ceb2:0xe5dbc0,ink=folded?0x384e52:0x72817b;
+  const w=folded?.39:.285,d=folded?.48:.365;
+  // A creased corner holds the printed area just above the road paint when the page settles.
+  const surface=folded?.027:.017;
+  m.box(0,surface-.004,0,w,.008,d,cream);
+  m.box(-w/2+.006,surface*.5,0,.012,surface,d,folded?0xb4ad96:cream);
+  if(folded){
+    m.box(.002,.007,-.003,w-.006,.011,d-.004,0xd1c7ab);
+    title(m,'BAY',surface+.001,-d*.40,ink);
+    m.box(0,surface+.0007,-.119,w*.85,.0015,.004,ink);
+    m.box(-.084,surface+.0008,-.040,.132,.0015,.109,0x85978e);
+    for(let i=0;i<4;i++)m.box(-.13+i*.027,surface+.0016,-.040+i*.007,.020,.0015,.044,0xb6c3ac);
+  }else{
+    m.box(-w*.23,surface+.001,-d*.35,w*.29,.0016,.018,0x477a76);
+    m.box(w*.13,surface+.001,-d*.34,w*.30,.0016,.006,ink);
+    m.box(-w*.04,surface+.001,-d*.21,w*.74,.0016,.005,ink);
+    m.box(w*.18,surface+.001,d*.28,w*.32,.0016,.018,0xbc735c);
+  }
+  for(let c=0;c<2;c++)for(let i=0;i<7;i++){
+    if(folded&&c===0&&i<3)continue;
+    const left=(c===0?-.41:.04)*w,z=(-.17+i*.072)*d;
+    const length=w*(i%3===2?.24:.34);
+    m.box(left+length/2,surface+.0008,z,length,.0015,folded?.005:.0038,ink);
+  }
+  return m.finish('paper',cream,ink);
+}
+
 export function makePropModels(): Record<PropKind,PropModel> {
   return {
     'red-book':book(.375,.475,.096,0xa45140,0x783f35,0xe1bd83,'CODE',0),
     'blue-book':book(.400,.495,.085,0x496979,0x354e5c,0xe0c788,'BAY',1),
     'green-book':book(.355,.455,.106,0x667554,0x4a5d46,0xd6ce9d,'TIDE',2),
-    plate:dinnerPlate(),bowl:soupBowl(),mug:dinerMug()
+    plate:dinnerPlate(),bowl:soupBowl(),mug:dinerMug(),
+    'loose-page':printing(false),newspaper:printing(true)
   };
 }

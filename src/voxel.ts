@@ -45,6 +45,9 @@ interface Fragment {
   slot: number;
   material: MaterialKind;
   age: number;
+  // Positive values are floating draft (metres), negative values are a rolling threshold (m/s).
+  waterResponse: number;
+  afloat: boolean;
   position: THREE.Vector3;
   velocity: THREE.Vector3;
   size: THREE.Vector3;
@@ -59,7 +62,7 @@ interface CellSnapshot { keys: Float64Array; surfaces: Uint32Array; }
 interface FragmentSnapshot {
   position: Triple; velocity: Triple; size: Triple; rotation: Triple; spin: Triple; tint: Triple;
   bounces: number; support: number | null; asleep: boolean;
-  material?: MaterialKind; age?: number;
+  material?: MaterialKind; age?: number; afloat?: boolean;
 }
 interface RubbleSnapshot { next: number; slots: FragmentSnapshot[]; }
 interface SectionSnapshot {
@@ -106,6 +109,18 @@ function inertia(material: MaterialKind,size: THREE.Vector3) {
   return THREE.MathUtils.clamp(Math.pow(size.x*size.y*size.z*motion[material].density/.018,.22),.44,1.8);
 }
 
+type FlowSampler = (x:number,y:number,z:number,velocity:THREE.Vector3)=>number;
+
+function waterResponse(material:MaterialKind,size:THREE.Vector3) {
+  if(material==='paper')return Math.max(.003,size.y*.20);
+  if(material==='foliage')return Math.max(.006,size.y*.21);
+  if(material==='wood')return Math.max(.012,size.y*.53);
+  const mass=size.x*size.y*size.z*motion[material].density;
+  // A tile chip can be swept along the pavement. A whole brick can resist the same current.
+  if(mass>.035 || size.y>.25)return 0;
+  return -(.18+mass*36+size.y*.9);
+}
+
 function fragmentGeometry() {
   const points: Triple[] = [[-.5,-.5,-.5],[.5,-.5,-.5],[.5,-.5,.5],[-.5,-.5,.5],[-.5,.5,-.5],[.5,.5,-.5],[-.5,.5,.5],[.16,.5,.5],[.5,.5,.12],[.5,.17,.5]];
   const positions: number[] = [], colors: number[] = [];
@@ -134,6 +149,11 @@ class RubbleField {
   private readonly moving = new Set<Fragment>();
   private readonly bins = new Map<number,Set<Fragment>>();
   private readonly supports = new Map<number,Set<Fragment>>();
+  private readonly wetSleepers = new Set<Fragment>();
+  private wetIterator?: SetIterator<Fragment>;
+  private wetClock=0;
+  private hadWater=false;
+  private readonly stream=new THREE.Vector3();
   private readonly transform = new THREE.Object3D();
   private readonly shade = new THREE.Color();
   private nextSlot = 0;
@@ -166,10 +186,75 @@ class RubbleField {
 
   private wake(p: Fragment) {
     if(p.bin===null)return;
+    this.wetSleepers.delete(p);
     this.unindex(this.bins,p.bin,p); this.unindex(this.supports,p.support,p);
     p.bin=p.support=null;
     p.bounces=0; this.moving.add(p);
     this.supportRemoved(-p.slot-1);
+  }
+
+  private sleep(p:Fragment,support:number|null) {
+    p.bin=binAt(p.position.x,p.position.z);p.support=support;
+    this.index(this.bins,p.bin,p);
+    if(support!==null)this.index(this.supports,support,p);
+    if(p.waterResponse!==0)this.wetSleepers.add(p);
+    this.moving.delete(p);
+  }
+
+  private wakeInCurrent(dt:number,sample:FlowSampler) {
+    this.wetClock-=dt;
+    if(this.wetClock>0 || !this.wetSleepers.size)return;
+    this.wetClock=.08;
+    // Rotate through mobile sleeping pieces. Large masonry and dry-map frames have no probe cost.
+    this.wetIterator??=this.wetSleepers.values();
+    const budget=Math.min(64,this.wetSleepers.size);
+    for(let i=0;i<budget;i++){
+      const next=this.wetIterator.next();
+      if(next.done){this.wetIterator=undefined;break;}
+      const p=next.value,pos=p.position,probe=pos.y-p.size.y*.5-.012;
+      const immersion=sample(pos.x,probe,pos.z,this.stream);
+      if(immersion<=.002){if(p.afloat){this.wake(p);p.afloat=false;}continue;}
+      const current=this.stream.length();
+      if(p.waterResponse>0){
+        const displaced=Math.abs(immersion-.012-p.waterResponse)>.022;
+        if(p.afloat?(displaced||current>.105):(immersion>.012+p.waterResponse||current>.45))this.wake(p);
+      }else if(current*Math.min(1,immersion/Math.max(.025,p.size.y*.63))>-p.waterResponse)this.wake(p);
+    }
+  }
+
+  // Returns 1 for rolling/jet-driven pieces, 2 for buoyant ones, and 0 when dry or in slack water.
+  private applyCurrent(p:Fragment,sample:FlowSampler,dt:number) {
+    const pos=p.position,v=p.velocity,probe=pos.y-p.size.y*.5-.012;
+    const depth=sample(pos.x,probe,pos.z,this.stream);
+    if(depth<=.002){p.afloat=false;return 0;}
+    const speed=Math.hypot(this.stream.x,this.stream.z);
+    if(Math.abs(this.stream.y)>.7){
+      p.afloat=false;v.lerp(this.stream,1-Math.exp(-dt*3.8));
+      p.spin.z+=this.stream.x*dt;p.spin.x-=this.stream.z*dt;return 1;
+    }
+    if(p.waterResponse>0 && depth>=p.waterResponse*.78){
+      p.afloat=true;
+      const target=probe+depth+p.size.y*.5-p.waterResponse;
+      const ease=1-Math.exp(-dt*(p.material==='wood'?3.6:7));
+      v.x+=(this.stream.x*.92-v.x)*ease;v.z+=(this.stream.z*.92-v.z)*ease;
+      v.y+=(THREE.MathUtils.clamp((target-pos.y)*7,-3,3)-v.y)*(1-Math.exp(-dt*9));
+      p.spin.multiplyScalar(Math.exp(-dt*5));p.rotation.x*=1-ease;p.rotation.z*=1-ease;
+      p.rotation.y+=Math.sin(p.slot*.61+p.age*1.8)*Math.min(.55,speed*.27)*dt;
+      if(speed<.075 && v.lengthSq()<.008 && Math.abs(target-pos.y)<.014){
+        pos.y=target;v.set(0,0,0);p.spin.set(0,0,0);this.sleep(p,null);
+      }
+      return 2;
+    }
+    p.afloat=false;
+    const traction=speed*Math.min(1,depth/Math.max(.025,p.size.y*.63));
+    const threshold=p.waterResponse<0?-p.waterResponse:.28;
+    if(traction<=threshold)return 0;
+    const weight=1-Math.exp(-dt*Math.min(7,1.8+traction*1.5));
+    const slip=Math.min(.70,.18+.44*(traction-threshold)/Math.max(.2,traction));
+    v.x+=(this.stream.x*slip-v.x)*weight;v.z+=(this.stream.z*slip-v.z)*weight;
+    const radius=Math.max(.045,p.size.z*.5);
+    p.spin.x+=(v.z/radius-p.spin.x)*weight;p.spin.z+=(-v.x/radius-p.spin.z)*weight;
+    return 1;
   }
 
   supportRemoved(key: number) {
@@ -233,7 +318,7 @@ class RubbleField {
     velocity.normalize().multiplyScalar((blast ? (Math.random()<.28?rand(3.4,7.4):rand(.55,3.2)) : rand(.4,1.6))/Math.sqrt(mass));
     velocity.y=(blast ? rand(1.1,6.3) : rand(.6,2.1))/Math.sqrt(mass);
     if(impact)this.launchVelocity(velocity,position,center,impact,mass);
-    const p: Fragment={slot,material:surface.material,age:0,position,velocity,size,rotation:new THREE.Euler(rand(-.8,.8),rand(-Math.PI,Math.PI),rand(-.8,.8),'YXZ'),
+    const p: Fragment={slot,material:surface.material,age:0,waterResponse:waterResponse(surface.material,size),afloat:false,position,velocity,size,rotation:new THREE.Euler(rand(-.8,.8),rand(-Math.PI,Math.PI),rand(-.8,.8),'YXZ'),
       spin:new THREE.Vector3(rand(-8,8),rand(-6,6),rand(-7,7)).multiplyScalar((hard?1.22:1)/Math.sqrt(mass)),bounces:0,support:null,bin:null};
     this.slots[slot]=p;this.moving.add(p);this.matrix(p);
     this.mesh.count=this.slots.length;
@@ -255,6 +340,7 @@ class RubbleField {
       const neighbors=this.bins.get(bin+dz*Z_STEP+dx);
       if(!neighbors)continue;
       for(const other of neighbors){
+        if(other.afloat)continue;
         const top=other.position.y+other.size.y*.50;
         if(top<=height || top>oldBottom+.06 || top<newBottom)continue;
         const a=x-other.position.x,b=z-other.position.z;
@@ -266,17 +352,23 @@ class RubbleField {
     return {height,support};
   }
 
-  update(dt: number) {
-    if(!this.moving.size || dt<=0)return;
+  update(dt: number,sample?:FlowSampler) {
+    if(dt<=0)return;
+    if(sample)this.wakeInCurrent(dt,sample);
+    else if(this.hadWater){for(const p of this.wetSleepers)if(p.afloat){this.wake(p);p.afloat=false;}}
+    this.hadWater=!!sample;
+    if(!this.moving.size)return;
     const steps=Math.max(1,Math.ceil(dt/.025)),step=dt/steps;
     for(const p of this.moving){
       const pos=p.position,v=p.velocity;
       const response=motion[p.material],mass=inertia(p.material,p.size);
       for(let i=0;i<steps;i++){
         p.age+=step;
-        const air=Math.max(0,1-response.drag*step/Math.sqrt(mass));
+        const water=sample&&p.waterResponse!==0?this.applyCurrent(p,sample,step):0;
+        if(p.bin!==null)break;
+        const air=water?1:Math.max(0,1-response.drag*step/Math.sqrt(mass));
         v.multiplyScalar(air);p.spin.multiplyScalar(1-Math.min(.2,response.drag*step*.35));
-        if(response.flutter){
+        if(response.flutter && !water){
           v.x+=Math.sin(p.age*6.8+p.slot)*response.flutter*step;
           v.z+=Math.cos(p.age*4.7+p.slot)*response.flutter*step;
           p.spin.z+=Math.cos(p.age*5.7+p.slot)*response.flutter*step;
@@ -284,7 +376,7 @@ class RubbleField {
         const nextX=pos.x+v.x*step,nextZ=pos.z+v.z*step;
         if(this.occupied(nextX,pos.y,pos.z)){p.spin.z+=v.x*.24;v.x*=-response.rebound;}else pos.x=nextX;
         if(this.occupied(pos.x,pos.y,nextZ)){p.spin.x-=v.z*.24;v.z*=-response.rebound;}else pos.z=nextZ;
-        v.y-=response.gravity*step;
+        if(water!==2)v.y-=response.gravity*step;
         const half=p.size.y*.5,oldBottom=pos.y-half;
         let nextY=pos.y+v.y*step;
         p.rotation.x+=p.spin.x*step;p.rotation.y+=p.spin.y*step;p.rotation.z+=p.spin.z*step;
@@ -297,17 +389,15 @@ class RubbleField {
               p.bounces++;v.y*=-response.rebound*rand(.83,1.1);v.x*=.69;v.z*=.69;
               p.spin.multiplyScalar(.46);p.spin.x+=v.z*.58;p.spin.z-=v.x*.58;continue;
             }
-            if(Math.hypot(v.x,v.z)>.37){
-              const friction=Math.exp(-response.grip*step);
+            if(water || Math.hypot(v.x,v.z)>.37){
+              const friction=Math.exp(-(water ? .65 : response.grip)*step);
               v.x*=friction;v.z*=friction;v.y=0;p.spin.multiplyScalar(friction);
-              const flat=1-Math.exp(-step*15);p.rotation.x*=1-flat;p.rotation.z*=1-flat;
+              if(!water){const flat=1-Math.exp(-step*15);p.rotation.x*=1-flat;p.rotation.z*=1-flat;}
               continue;
             }
             // Stop on a broad face. The yaw and gentle lean keep the heap irregular.
             p.rotation.x=rand(-.055,.055);p.rotation.z=rand(-.06,.06);v.set(0,0,0);
-            p.bin=binAt(pos.x,pos.z);p.support=floor.support;
-            this.index(this.bins,p.bin,p);if(p.support!==null)this.index(this.supports,p.support,p);
-            this.moving.delete(p);break;
+            this.sleep(p,floor.support);break;
           }
         }
         pos.y=nextY;
@@ -325,24 +415,27 @@ class RubbleField {
         return {
           position: xyz(p.position), velocity: xyz(p.velocity), size: xyz(p.size), rotation: xyz(p.rotation),
           spin: xyz(p.spin), tint: [this.shade.r, this.shade.g, this.shade.b], bounces: p.bounces,
-          support: p.support, asleep: p.bin !== null, material:p.material, age:p.age,
+          support: p.support, asleep: p.bin !== null, material:p.material, age:p.age, afloat:p.afloat,
         };
       }),
     };
   }
 
   restoreCheckpoint(saved: RubbleSnapshot) {
-    this.slots.length=0;this.moving.clear();this.bins.clear();this.supports.clear();
+    this.slots.length=0;this.moving.clear();this.bins.clear();this.supports.clear();this.wetSleepers.clear();this.wetIterator=undefined;this.wetClock=0;
     this.nextSlot=saved.next;
+    this.hadWater=saved.slots.some(f=>f.afloat);
     saved.slots.forEach((f,slot) => {
-      const p:Fragment={slot,material:f.material??'brick',age:f.age??0,position:new THREE.Vector3(...f.position),velocity:new THREE.Vector3(...f.velocity),
+      const p:Fragment={slot,material:f.material??'brick',age:f.age??0,waterResponse:0,afloat:f.afloat??false,position:new THREE.Vector3(...f.position),velocity:new THREE.Vector3(...f.velocity),
         size:new THREE.Vector3(...f.size),rotation:new THREE.Euler(...f.rotation,'YXZ'),spin:new THREE.Vector3(...f.spin),
         bounces:f.bounces,support:f.support,bin:f.asleep?binAt(f.position[0],f.position[2]):null};
       this.slots.push(p);
+      p.waterResponse=waterResponse(p.material,p.size);
       if(p.bin===null)this.moving.add(p);
       else {
         this.index(this.bins,p.bin,p);
         if(p.support!==null)this.index(this.supports,p.support,p);
+        if(p.waterResponse!==0)this.wetSleepers.add(p);
       }
       this.matrix(p);this.mesh.setColorAt(slot,this.shade.setRGB(...f.tint));
     });
@@ -352,11 +445,14 @@ class RubbleField {
 
   dispose() {
     this.mesh.removeFromParent();this.mesh.geometry.dispose();this.mesh.material.dispose();this.mesh.dispose();
-    this.slots.length=0;this.moving.clear();this.bins.clear();this.supports.clear();
+    this.slots.length=0;this.moving.clear();this.bins.clear();this.supports.clear();this.wetSleepers.clear();this.wetIterator=undefined;
   }
 }
 
 export class VoxelWorld {
+  geometryRevision=0;
+  waterFlow?:FlowSampler;
+  hasWaterFlow?:()=>boolean;
   props?: {
     raycast(origin:THREE.Vector3,dir:THREE.Vector3,max:number):RayHit|null;
     damage(center:THREE.Vector3,radius:number,strength:number,impact?:Impact):number;
@@ -423,6 +519,14 @@ export class VoxelWorld {
     if ((y & 15) === 15) this.dirty.add(ck + Y_STEP);
     if ((z & 15) === 0) this.dirty.add(ck - Z_STEP);
     if ((z & 15) === 15) this.dirty.add(ck + Z_STEP);
+  }
+
+  groupCellCounts(): Map<string, number> {
+    const counts = new Map<string, number>();
+    for (const { group } of this.cells.values()) {
+      counts.set(group, (counts.get(group) ?? 0) + 1);
+    }
+    return counts;
   }
 
   solidAt(x: number, y: number, z: number): boolean {
@@ -509,6 +613,8 @@ export class VoxelWorld {
   }
 
   flush(): void {
+    if(!this.dirty.size)return;
+    this.geometryRevision++;
     for (const key of this.dirty) {
       const chunk = this.chunks.get(key);
       if (!chunk) continue;
@@ -522,6 +628,7 @@ export class VoxelWorld {
       if (chunk.mesh) chunk.mesh.geometry = geometry;
       else {
         chunk.mesh = new THREE.Mesh(geometry, this.materials);
+        chunk.mesh.userData.terrainShadow=true;
         chunk.mesh.castShadow = chunk.mesh.receiveShadow = true;
         chunk.mesh.name = 'Destructible town';
         this.scene.add(chunk.mesh);
@@ -711,7 +818,7 @@ export class VoxelWorld {
       }
       if (landed) { this.settle(piece,this.temp.clone()); this.falling.splice(i,1); }
     }
-    this.fragments.update(dt);
+    this.fragments.update(dt,this.hasWaterFlow?.()===false?undefined:this.waterFlow);
     if (this.dirty.size) this.flush();
   }
 
@@ -783,7 +890,8 @@ export class VoxelWorld {
       rubble.next<0 || rubble.next>=FRAGMENT_LIMIT || (rubble.slots.length<FRAGMENT_LIMIT && rubble.next!==rubble.slots.length))invalid();
     for(const f of rubble.slots)if(!f || ![f.position,f.velocity,f.size,f.rotation,f.spin,f.tint].every(triple) ||
       !Number.isInteger(f.bounces) || typeof f.asleep!=='boolean' || (f.support!==null && !Number.isSafeInteger(f.support)) ||
-      (f.material!==undefined&&!Object.hasOwn(motion,f.material))||(f.age!==undefined&&!Number.isFinite(f.age)))invalid();
+      (f.material!==undefined&&!Object.hasOwn(motion,f.material))||(f.age!==undefined&&!Number.isFinite(f.age))||
+      (f.afloat!==undefined&&typeof f.afloat!=='boolean'))invalid();
 
     for(const chunk of this.chunks.values())if(chunk.mesh){chunk.mesh.removeFromParent();chunk.mesh.geometry.dispose();}
     for(const p of this.falling){p.mesh.removeFromParent();p.mesh.geometry.dispose();}
