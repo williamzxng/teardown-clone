@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { VoxelWorld, type MaterialKind } from './voxel';
+import { WaterTank } from './water';
 
 type Hue = number;
 type Opening = [from: number, to: number, bottom: number, top: number];
@@ -268,6 +269,82 @@ export function buildTown(world: VoxelWorld, scene: THREE.Scene) {
   lettering('DINER',5.125,4.10,-.992,2.37,.54,'#f7ddb0',[5.12,4.12,-1.12],0,'900 96px Georgia');
   lettering('EAT  •  HERE',5.125,3.66,-.992,1.86,.185,'#e8ad67',[5.12,3.67,-1.12]);
 
+  // The press and the harbour flats have open stairwells all the way to their roofs.
+  function buildMidrise(x:number,z:number,storeys:number,press:boolean) {
+    const b=group(press?'bay-press':'harbour-flats');
+    const width=10, depth=10, front=z+depth-.25, east=x+width-.25;
+    const masonry=press?[0xa65e45,0xa36149,0xaf6a4e,0xa45e46]:[0xdbc8a5,0xd5c3a0,0xdeccaa];
+    const trim=press?0xc5a37c:0x63887e;
+    const frame=press?0x48595b:0x476b67;
+    const floor=press?0x8e7864:0xa5a69a;
+    const stairLeft=x+.5, stairRight=x+2.25;
+    const stairBack=z+1.5, stairFront=stairBack+6;
+    const roof=.25+storeys*3;
+    const frontBays=[x+.75,x+4,x+7.25];
+    const sideBays=[z+1,z+4.25,z+7.25];
+    function slab(top:number) {
+      b(x,top-.25,z,stairLeft,top,z+depth,floor,'stone');
+      b(stairRight,top-.25,z,x+width,top,z+depth,floor,'stone');
+      b(stairLeft,top-.25,z,stairRight,top,stairBack,floor,'stone');
+      b(stairLeft,top-.25,stairFront,stairRight,top,z+depth,floor,'stone');
+    }
+    b(x,0,z,x+width,.25,z+depth,floor,'stone');
+    for(let level=0;level<storeys;level++) {
+      const base=.25+level*3, ceiling=base+3;
+      const windows=frontBays.map((left,i):Opening=>[left,left+2,base+(level===0&&i===1?0:.5),base+2.5]);
+      const sideWindows=sideBays.map((left):Opening=>[left,left+1.75,base+.75,base+2.5]);
+      panel(b,'x',front,x,x+width,base,ceiling,windows,masonry,press?'brick':'plaster');
+      panel(b,'x',z,x,x+width,base,ceiling,[],masonry,press?'brick':'plaster');
+      panel(b,'z',x,z,z+depth,base,ceiling,sideWindows,masonry,press?'brick':'plaster');
+      panel(b,'z',east,z,z+depth,base,ceiling,sideWindows,masonry,press?'brick':'plaster');
+      windows.forEach(([left,right,low,high],i)=>{
+        if(level||i!==1)windowX(b,left,right,low,high,front,frame);
+        else b(left,high-.25,front,right,high,front+.25,palette.glass,'glass');
+      });
+      for(const opening of sideWindows){windowZ(b,...opening,x);windowZ(b,...opening,east);}
+      slab(ceiling);
+      for(let step=0;step<12;step++){
+        const top=base+(step+1)*.25;
+        const treadZ=stairFront-(step+1)*.5;
+        b(stairLeft,top-.5,treadZ,stairRight,top,treadZ+.5,press?0x9d8062:0xafb4a5,press?'wood':'stone');
+      }
+      if(press) {
+        // Projecting pilasters and lintels catch the light between the inset factory windows.
+        for(const offset of [0,3.25,6.5,9.5]){
+          b(x+offset,base,front+.25,x+offset+.5,ceiling,front+.5,masonry[0],'brick');
+        }
+        b(x-.25,ceiling-.5,front,x+width+.25,ceiling-.25,front+.75,trim,'stone');
+        b(x+3.5,base,z+.5,x+6,base+1.25,z+1.5,level%2?0x726e5f:0x73695d,'metal');
+        b(x+3.75,base+1.25,z+.75,x+5.75,base+1.75,z+1.25,0xc7c0a6,'plaster');
+      }else if(level>0) {
+        const left=x+(level%2?3.5:.5),right=left+5.75;
+        b(left,base-.25,front,right,base,front+1.5,trim,'stone');
+        for(let post=left;post<right;post+=1.75)b(post,base,front+1.25,post+.25,base+.75,front+1.5,frame,'metal');
+        b(left,base+.75,front+1.25,right,base+1,front+1.5,trim,'metal');
+        b(x+7,base,z+.75,x+9,base+.5,z+1.75,0x9b7554,'wood');
+        b(x+7,base+.5,z+.75,x+9,base+1,z+1,0xba976b,'wood');
+      }
+    }
+    b(x,roof,z,x+width,roof+.5,z+.25,trim,'stone');
+    b(x,roof,z,x+.25,roof+.5,z+depth,trim,'stone');
+    b(east,roof,z,x+width,roof+.5,z+depth,trim,'stone');
+    const signBottom=press?roof:roof-.25;
+    b(x+1.25,signBottom,front,x+8.75,roof+1.25,front+.5,press?0x334e50:0x547c72,'metal');
+    lettering(press?'BAY PRESS':'HARBOUR HOUSE',x+5,roof+.65,front+.506,6.45,.56,'#ecdebc',[x+5,roof+.65,front+.38],0,'bold 96px Georgia');
+    roofVent(b,x+6.25,roof,z+2);
+    if(press){
+      b(x+2.5,roof,z+1,x+3.5,roof+2.25,z+2,masonry[0],'brick');
+      b(x+2.25,roof+2.25,z+.75,x+3.75,roof+2.5,z+2.25,trim,'stone');
+    }else{
+      b(x+4.5,roof,z+2,x+6.25,roof+1.75,z+4.25,0xb7aa8d,'plaster');
+      b(x+4.25,roof+1.75,z+1.75,x+6.5,roof+2,z+4.5,frame,'metal');
+    }
+  }
+  buildMidrise(-30,-22.5,4,true);
+  buildMidrise(5.5,-39.5,5,false);
+  pavement(-26.25,-12.5,-23.75,.25,'press-path');
+  pavement(4,-29.5,16,-28,'flats-path');
+
   // Weatherboard shop with a real pitched roof, bait barrels and hand-painted board.
   const bait=group('bait-shop');
   const boards=[0xaa915d,0xb19b69,0xa58c5c,0xb8a271];
@@ -316,16 +393,7 @@ export function buildTown(world: VoxelWorld, scene: THREE.Scene) {
     tower(tx-1.5,y,tz-1.5,tx+1.5,y+.25,tz-1.25,0x867657,'metal');
     tower(tx-1.5,y,tz+1,tx+1.5,y+.25,tz+1.5,0x897857,'metal');
   }
-  const tank=(y:number,h:number,r:number,color:Hue)=>{
-    for(let iz=-r;iz<r;iz+=.25) {
-      const span=Math.max(.25,Math.round(Math.sqrt(Math.max(0,r*r-(iz+.125)**2))*4)/4);
-      tower(tx-span,y,tz+iz,tx+span,y+h,tz+iz+.25,color,'metal');
-    }
-  };
-  tank(6.5,.5,1.75,0x834b3c); tank(7,2.5,2.25,0xab674b);
-  tank(7.5,.25,2.25,0x815746); tank(9,.25,2.25,0x815746);
-  tank(9.5,.25,2.5,0x736b57); tank(9.75,.25,2,0x808674);
-  tank(10,.25,1.5,0x899080); tank(10.25,.25,.75,0x909687);
+  const water=new WaterTank(world,scene,tx,tz);
   lettering('WB',tx,8.36,tz+2.255,1.38,.86,'#ebd4a4',[tx,8.36,tz+2.13],0,'bold 96px Georgia');
 
   function streetTree(x:number,z:number,h:number,variant:number) {
@@ -508,6 +576,7 @@ export function buildTown(world: VoxelWorld, scene: THREE.Scene) {
   return {
     bell,
     update(dt:number) {
+      water.update(dt);
       accumulated+=dt;
       if(accumulated>.12) {
         for(const {mesh,anchor} of decals) mesh.visible=world.solidAt(anchor.x,anchor.y,anchor.z);
@@ -523,6 +592,7 @@ export function buildTown(world: VoxelWorld, scene: THREE.Scene) {
       } else bellSpeed=0;
     },
     dispose() {
+      water.dispose();
       scene.remove(decoration);
       const materials=new Set<THREE.Material>();
       decoration.traverse(child=>{

@@ -40,7 +40,199 @@ interface FallingPiece {
   spin: THREE.Vector3;
   probes: THREE.Vector3[];
 }
-interface Chip { x: number; y: number; z: number; vx: number; vy: number; vz: number; size: number; age: number; life: number; color: THREE.Color; }
+interface Fragment {
+  slot: number;
+  position: THREE.Vector3;
+  velocity: THREE.Vector3;
+  size: THREE.Vector3;
+  rotation: THREE.Euler;
+  spin: THREE.Vector3;
+  bounces: number;
+  support: number | null;
+  bin: number | null;
+}
+
+// Full-sized masonry, broken boards, sheet metal and shards share a chipped-corner silhouette.
+const fragmentDimensions: Record<MaterialKind, Triple> = {
+  brick: [.48,.19,.25], wood: [.79,.105,.22], glass: [.34,.035,.18], metal: [.56,.072,.32],
+  plaster: [.38,.105,.24], stone: [.4,.27,.34], foliage: [.31,.15,.28],
+};
+
+function fragmentGeometry() {
+  const points: Triple[] = [[-.5,-.5,-.5],[.5,-.5,-.5],[.5,-.5,.5],[-.5,-.5,.5],[-.5,.5,-.5],[.5,.5,-.5],[-.5,.5,.5],[.16,.5,.5],[.5,.5,.12],[.5,.17,.5]];
+  const positions: number[] = [], colors: number[] = [];
+  const polygon = (indices: number[], shade: number) => {
+    for (let i=1; i<indices.length-1; i++) for (const v of [indices[0],indices[i],indices[i+1]]) {
+      positions.push(...points[v]); colors.push(shade,shade,shade);
+    }
+  };
+  polygon([0,1,2,3],.78); polygon([4,6,7,8,5],1); polygon([0,4,5,1],.91); polygon([3,2,9,7,6],.95);
+  polygon([0,3,6,4],.87); polygon([1,5,8,9,2],.92); polygon([7,9,8],1.14);
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position',new THREE.Float32BufferAttribute(positions,3));
+  g.setAttribute('color',new THREE.Float32BufferAttribute(colors,3));
+  g.computeVertexNormals();
+  return g;
+}
+
+const FRAGMENT_LIMIT = 768;
+const BIN_SIZE = .9;
+const rand = (min: number, max: number) => min + Math.random() * (max-min);
+const binAt = (x: number,z: number) => pack(Math.floor(x/BIN_SIZE),0,Math.floor(z/BIN_SIZE));
+
+class RubbleField {
+  private readonly mesh = new THREE.InstancedMesh(fragmentGeometry(),new THREE.MeshLambertMaterial({vertexColors:true}),FRAGMENT_LIMIT);
+  private readonly slots: Fragment[] = [];
+  private readonly moving = new Set<Fragment>();
+  private readonly bins = new Map<number,Set<Fragment>>();
+  private readonly supports = new Map<number,Set<Fragment>>();
+  private readonly transform = new THREE.Object3D();
+  private readonly shade = new THREE.Color();
+  private nextSlot = 0;
+
+  constructor(scene: THREE.Scene,private readonly occupied: (x:number,y:number,z:number)=>boolean) {
+    this.mesh.name='Material rubble';
+    this.mesh.count=0;
+    this.mesh.frustumCulled=false;
+    this.mesh.castShadow=this.mesh.receiveShadow=true;
+    this.mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+    scene.add(this.mesh);
+  }
+
+  private matrix(p: Fragment) {
+    this.transform.position.copy(p.position); this.transform.rotation.copy(p.rotation); this.transform.scale.copy(p.size);
+    this.transform.updateMatrix(); this.mesh.setMatrixAt(p.slot,this.transform.matrix);
+  }
+
+  private unindex(index: Map<number,Set<Fragment>>,key: number | null,p: Fragment) {
+    if(key===null)return;
+    const items=index.get(key);
+    if(items?.delete(p) && !items.size)index.delete(key);
+  }
+
+  private index(index: Map<number,Set<Fragment>>,key: number,p: Fragment) {
+    let items=index.get(key);
+    if(!items){items=new Set();index.set(key,items);}
+    items.add(p);
+  }
+
+  private wake(p: Fragment) {
+    if(p.bin===null)return;
+    this.unindex(this.bins,p.bin,p); this.unindex(this.supports,p.support,p);
+    p.bin=p.support=null;
+    p.bounces=0; this.moving.add(p);
+    this.supportRemoved(-p.slot-1);
+  }
+
+  supportRemoved(key: number) {
+    const atop=this.supports.get(key);
+    if(!atop)return;
+    this.supports.delete(key);
+    for(const p of atop)this.wake(p);
+  }
+
+  scatter(center: THREE.Vector3,radius: number) {
+    // Only nearby sleeping pieces are examined, once per explosion.
+    const reach=radius*1.35, near: Fragment[]=[];
+    for(let z=Math.floor((center.z-reach)/BIN_SIZE);z<=Math.floor((center.z+reach)/BIN_SIZE);z++){
+      for(let x=Math.floor((center.x-reach)/BIN_SIZE);x<=Math.floor((center.x+reach)/BIN_SIZE);x++){
+        const pieces=this.bins.get(pack(x,0,z));
+        if(pieces)for(const p of pieces)if(p.position.distanceToSquared(center)<reach*reach)near.push(p);
+      }
+    }
+    for(const p of near){
+      this.wake(p);
+      p.velocity.copy(p.position).sub(center).normalize().multiplyScalar(rand(1.5,4.8));
+      p.velocity.y=rand(1.8,4.4); p.spin.set(rand(-4,4),rand(-4,4),rand(-3,3));
+    }
+  }
+
+  spawn(key: number,surface: Surface,center: THREE.Vector3,blast: boolean,normal: THREE.Vector3) {
+    const slot=this.nextSlot;
+    this.nextSlot=(slot+1)%FRAGMENT_LIMIT;
+    const old=this.slots[slot];
+    if(old){this.wake(old);this.moving.delete(old);}
+    const position=new THREE.Vector3((xOf(key)+.5)*SIZE,(yOf(key)+.5)*SIZE,(zOf(key)+.5)*SIZE);
+    const dimensions=fragmentDimensions[surface.material];
+    // Most fragments drop close to the breach. Occasional heavy pieces skip into the street.
+    const heavy=blast && Math.random()<.27;
+    const scale=blast ? (heavy?rand(1.14,1.62):rand(.64,1.07)) : rand(.32,.71);
+    const size=new THREE.Vector3(dimensions[0]*rand(.85,1.20),dimensions[1]*rand(.85,1.18),dimensions[2]*rand(.78,1.13)).multiplyScalar(scale);
+    const velocity=position.clone().sub(center);
+    velocity.y=0; velocity.addScaledVector(normal,rand(.7,2.5)); velocity.x+=rand(-.8,.8);velocity.z+=rand(-.8,.8);
+    velocity.normalize().multiplyScalar(blast ? (Math.random()<.28?rand(3.4,6.1):rand(.55,2.6)) : rand(.4,1.6));
+    velocity.y=blast ? rand(1.1,5.5) : rand(.6,2.4);
+    const p: Fragment={slot,position,velocity,size,rotation:new THREE.Euler(rand(-.8,.8),rand(-Math.PI,Math.PI),rand(-.8,.8),'YXZ'),
+      spin:new THREE.Vector3(rand(-8,8),rand(-6,6),rand(-7,7)),bounces:0,support:null,bin:null};
+    this.slots[slot]=p;this.moving.add(p);this.matrix(p);
+    this.mesh.count=this.slots.length;
+    this.mesh.setColorAt(slot,this.shade.copy(surface.color).multiplyScalar(rand(.86,1.10)));
+    this.mesh.instanceMatrix.needsUpdate=true;this.mesh.instanceColor!.needsUpdate=true;
+  }
+
+  private groundUnder(p: Fragment,oldBottom: number,newBottom: number) {
+    const {x,z}=p.position;
+    let height=0, support:number|null=null;
+    const gx=Math.floor(x/SIZE),gz=Math.floor(z/SIZE);
+    for(let y=Math.floor((oldBottom+.025)/SIZE);y>=Math.max(0,Math.floor(newBottom/SIZE));y--){
+      if(this.occupied(x,(y+.5)*SIZE,z)){height=(y+1)*SIZE;support=pack(gx,y,gz);break;}
+    }
+    const bin=binAt(x,z);
+    for(let dz=-1;dz<=1;dz++)for(let dx=-1;dx<=1;dx++){
+      const neighbors=this.bins.get(bin+dz*Z_STEP+dx);
+      if(!neighbors)continue;
+      for(const other of neighbors){
+        const top=other.position.y+other.size.y*.50;
+        if(top<=height || top>oldBottom+.06 || top<newBottom)continue;
+        const a=x-other.position.x,b=z-other.position.z;
+        const cos=Math.cos(other.rotation.y),sin=Math.sin(other.rotation.y);
+        if(Math.abs(a*cos-b*sin)>(other.size.x+p.size.z)*.40 || Math.abs(a*sin+b*cos)>(other.size.z+p.size.z)*.40)continue;
+        height=top;support=-other.slot-1;
+      }
+    }
+    return {height,support};
+  }
+
+  update(dt: number) {
+    if(!this.moving.size || dt<=0)return;
+    const steps=Math.max(1,Math.ceil(dt/.025)),step=dt/steps;
+    for(const p of this.moving){
+      const pos=p.position,v=p.velocity;
+      for(let i=0;i<steps;i++){
+        const nextX=pos.x+v.x*step,nextZ=pos.z+v.z*step;
+        if(this.occupied(nextX,pos.y,pos.z))v.x*=-.3;else pos.x=nextX;
+        if(this.occupied(pos.x,pos.y,nextZ))v.z*=-.3;else pos.z=nextZ;
+        v.y-=13.8*step;
+        const half=p.size.y*.5,oldBottom=pos.y-half;
+        let nextY=pos.y+v.y*step;
+        p.rotation.x+=p.spin.x*step;p.rotation.y+=p.spin.y*step;p.rotation.z+=p.spin.z*step;
+        if(v.y>0 && this.occupied(pos.x,nextY+half,pos.z)){v.y*=-.23;nextY=pos.y;}
+        if(v.y<=0){
+          const floor=this.groundUnder(p,oldBottom,nextY-half);
+          if(nextY-half<=floor.height){
+            pos.y=floor.height+half;
+            if(p.bounces<2 && -v.y>1.7){
+              p.bounces++;v.y*=-rand(.20,.35);v.x*=.53;v.z*=.53;p.spin.multiplyScalar(.51);continue;
+            }
+            // Stop on a broad face. The yaw and gentle lean keep the heap irregular.
+            p.rotation.x=rand(-.055,.055);p.rotation.z=rand(-.06,.06);v.set(0,0,0);
+            p.bin=binAt(pos.x,pos.z);p.support=floor.support;
+            this.index(this.bins,p.bin,p);if(p.support!==null)this.index(this.supports,p.support,p);
+            this.moving.delete(p);break;
+          }
+        }
+        pos.y=nextY;
+      }
+      this.matrix(p);
+    }
+    this.mesh.instanceMatrix.needsUpdate=true;
+  }
+
+  dispose() {
+    this.mesh.removeFromParent();this.mesh.geometry.dispose();this.mesh.material.dispose();this.mesh.dispose();
+    this.slots.length=0;this.moving.clear();this.bins.clear();this.supports.clear();
+  }
+}
 
 export class VoxelWorld {
   private readonly cells = new Map<number, Surface>();
@@ -54,18 +246,12 @@ export class VoxelWorld {
     new THREE.MeshLambertMaterial({ vertexColors: true }),
     new THREE.MeshLambertMaterial({ vertexColors: true, transparent: true, opacity: .52, depthWrite: false }),
   ];
-  private readonly chipMesh = new THREE.InstancedMesh(new THREE.BoxGeometry(1, 1, 1), new THREE.MeshLambertMaterial(), 288);
-  private readonly chips: Chip[] = [];
+  private readonly fragments: RubbleField;
   private readonly temp = new THREE.Vector3();
-  private readonly dummy = new THREE.Object3D();
   private rubbleGroup = 0;
 
   constructor(private readonly scene: THREE.Scene) {
-    this.chipMesh.name = 'Flying voxel fragments';
-    this.chipMesh.frustumCulled = false;
-    this.chipMesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
-    this.chipMesh.count = 0;
-    scene.add(this.chipMesh);
+    this.fragments=new RubbleField(scene,(x,y,z)=>this.solidAt(x,y,z));
   }
 
   box(x0: number, y0: number, z0: number, x1: number, y1: number, z1: number, color: number, material: MaterialKind = 'plaster', group = 'town'): void {
@@ -101,6 +287,7 @@ export class VoxelWorld {
     } else {
       this.cells.delete(k);
       chunk?.cells.delete(k);
+      this.fragments.supportRemoved(k);
     }
     this.dirty.add(ck);
     if ((x & 15) === 0) this.dirty.add(ck - 1);
@@ -211,7 +398,17 @@ export class VoxelWorld {
     if (radius <= 0 || strength <= 0) return 0;
     let removed = 0;
     const chipCandidates: { k: number; surface: Surface }[] = [];
-    const chipCount = Math.min(54, Math.ceil(6 + radius * 13));
+    const blast=radius>=1;
+    const chipCount=blast?Math.min(140,Math.ceil(30+radius*27)):Math.max(2,Math.ceil(6*radius));
+    const normal=new THREE.Vector3();
+    for(const axis of ['x','y','z'] as const){
+      this.temp.copy(center);this.temp[axis]-=.14;
+      const negative=this.solidAt(this.temp.x,this.temp.y,this.temp.z);
+      this.temp[axis]+=.28;
+      normal[axis]=Number(negative)-Number(this.solidAt(this.temp.x,this.temp.y,this.temp.z));
+    }
+    normal.normalize();
+    if(blast)this.fragments.scatter(center,radius);
     for (let y = Math.floor((center.y-radius)/SIZE); y <= Math.floor((center.y+radius)/SIZE); y++) {
       for (let z = Math.floor((center.z-radius)/SIZE); z <= Math.floor((center.z+radius)/SIZE); z++) {
         for (let x = Math.floor((center.x-radius)/SIZE); x <= Math.floor((center.x+radius)/SIZE); x++) {
@@ -234,13 +431,11 @@ export class VoxelWorld {
         }
       }
     }
-    for (const {k, surface} of chipCandidates) {
-      const x = (xOf(k)+.5)*SIZE, y = (yOf(k)+.5)*SIZE, z = (zOf(k)+.5)*SIZE;
-      const scale = (1.8 + Math.random()*2.5) / Math.max(.2, Math.hypot(x-center.x,y-center.y,z-center.z));
-      this.chips.push({ x,y,z, vx: (x-center.x)*scale, vy: 1.6+Math.random()*3+Math.max(0,(y-center.y)*scale), vz:(z-center.z)*scale,
-        size: SIZE*(.20+Math.random()*.55), age:0, life:.55+Math.random()*1.2, color:surface.color });
+    const amount=Math.min(chipCandidates.length,Math.ceil(removed * (blast ? .47 : .35)));
+    for(let i=0;i<amount;i++){
+      const {k,surface}=chipCandidates[i];
+      this.fragments.spawn(k,surface,center,blast,normal);
     }
-    if (this.chips.length > 288) this.chips.splice(0, this.chips.length - 288);
     return removed;
   }
 
@@ -331,24 +526,7 @@ export class VoxelWorld {
       }
       if (landed) { this.settle(piece); this.falling.splice(i,1); }
     }
-    if (this.chips.length || this.chipMesh.count) {
-      for (let i = this.chips.length-1; i >= 0; i--) {
-        const p = this.chips[i];
-        p.age += dt;
-        if (p.age >= p.life) { this.chips.splice(i,1); continue; }
-        p.vy -= 14*dt; p.x += p.vx*dt; p.y += p.vy*dt; p.z += p.vz*dt;
-        if (p.y < p.size*.5) { p.y=p.size*.5; p.vy=Math.abs(p.vy)*.23; p.vx*=.77; p.vz*=.77; }
-      }
-      for (let i=0; i<this.chips.length; i++) {
-        const p=this.chips[i];
-        this.dummy.position.set(p.x,p.y,p.z);
-        this.dummy.rotation.set(p.age*p.vx,p.age*p.vz,p.age*2);
-        this.dummy.scale.setScalar(p.size*Math.min(1,(p.life-p.age)*5)); this.dummy.updateMatrix();
-        this.chipMesh.setMatrixAt(i,this.dummy.matrix); this.chipMesh.setColorAt(i,p.color);
-      }
-      this.chipMesh.count=this.chips.length; this.chipMesh.instanceMatrix.needsUpdate=true;
-      if (this.chipMesh.instanceColor) this.chipMesh.instanceColor.needsUpdate=true;
-    }
+    this.fragments.update(dt);
     if (this.dirty.size) this.flush();
   }
 
@@ -358,10 +536,9 @@ export class VoxelWorld {
       this.scene.remove(chunk.mesh); chunk.mesh.geometry.dispose();
     }
     for (const piece of this.falling) { this.scene.remove(piece.mesh); piece.mesh.geometry.dispose(); }
-    this.scene.remove(this.chipMesh);
-    this.chipMesh.geometry.dispose(); (this.chipMesh.material as THREE.Material).dispose(); this.chipMesh.dispose();
+    this.fragments.dispose();
     this.materials.forEach(m => m.dispose());
     this.cells.clear(); this.chunks.clear(); this.dirty.clear(); this.surfaces.clear(); this.supportSeeds.clear(); this.foundations.clear();
-    this.chips.length=0; this.falling.length=0;
+    this.falling.length=0;
   }
 }

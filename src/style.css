@@ -88,3 +88,19 @@ dl{margin:0 0 22px}dl div{border-top:1px solid #b6c5ac29;display:flex;justify-co
   .stick,.touch-actions{bottom:calc(66px + env(safe-area-inset-bottom,0px))}
   body[data-state=playing] .loadout{bottom:calc(10px + env(safe-area-inset-bottom,0px))}
 }
+@media (min-width:621px){
+  .slot{width:clamp(43px,4.8vw,72px);height:clamp(45px,4.7vw,68px)}
+}
+@media (max-width:620px){
+  .loadout{max-width:calc(100vw - 2 * var(--edge))}
+  #slots{gap:3px}
+  .slot,body[data-state=playing] .slot{
+    width:clamp(33px,calc((100vw - 2 * var(--edge) - 18px) / 7),52px);
+    height:42px;padding:8px 2px 3px
+  }
+  .slot-key{left:4px;top:2px;font-size:8px}
+  #hint{max-width:96vw;white-space:normal;text-align:center}
+}
+@media (pointer:coarse) and (max-width:850px) and (orientation:landscape){
+  .stick,.touch-actions{bottom:64px}
+}

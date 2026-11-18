@@ -4,7 +4,7 @@ import {VoxelWorld} from './voxel'
 import {buildTown} from './town'
 import {Toolbelt} from './tools'
 import {Player} from './player'
-import {icon, mountInventory, markEquipped} from './interface'
+import {icon, mountInventory, markEquipped, toolNames} from './interface'
 
 const el=<T extends HTMLElement=HTMLElement>(id:string)=>document.getElementById(id) as T
 const canvas=el<HTMLCanvasElement>('world')
@@ -83,6 +83,9 @@ function launch(){
   const guide=el<HTMLDialogElement>('guide')
   const toBell=new THREE.Vector3()
   let touchX=0,touchForward=0,fireHeld=false,jumpQueued=false
+  const touchFire=document.querySelector<HTMLButtonElement>('[data-action="fire"]')!
+  const touchRing=document.querySelector<HTMLButtonElement>('[data-action="interact"]')!
+  const touchDetonate=document.querySelector<HTMLButtonElement>('[data-action="detonate"]')!
   let redraw=true,shadowTime=0,shadowDelay=0,lastRemoval=0
   const isTouch=matchMedia('(pointer:coarse)').matches
 
@@ -105,6 +108,8 @@ function launch(){
   }
   function select(i:number){
     selected=i
+    fireHeld=false
+    touchFire.textContent=i===3?'Throw':'Fire'
     belt?.select(i)
     markEquipped(i,belt?.charges??0)
   }
@@ -166,7 +171,7 @@ function launch(){
     if(!isTouch && canvas.requestPointerLock){
       try{const pending=canvas.requestPointerLock();if(pending)pending.catch(()=>{})}catch{}
     }
-    if(!hasOpened)showNotice(isTouch?'Drag to look · Left stick to move':'WASD to move   ·   Click to use tool   ·   1–4 to switch',4)
+    if(!hasOpened)showNotice(isTouch?'Drag to look · Left stick to move':'WASD to move   ·   Click to use tool   ·   1–7 to switch',4)
     hasOpened=true
   }
   function pauseGame(){
@@ -228,9 +233,9 @@ function launch(){
     el('fullscreen').title=label
   })
   const controls=isTouch?[
-    ['Move','Left stick'],['Look','Drag the scene'],['Select tool','Tap equipment'],['Use tool','Fire'],['Jump','Jump'],['Ring bell / Detonate','Use']
+    ['Move','Left stick'],['Look','Drag the scene'],['Select tool','Tap equipment'],['Use tool / Throw TNT','Fire / Throw'],['Detonate TNT','Detonate'],['Jump','Jump'],['Ring service bell','Ring']
   ]:[
-    ['Move / Sprint','W A S D / Shift'],['Look','Mouse'],['Jump','Space'],['Select tool','1 – 4 / Wheel'],['Use tool','Left click'],['Detonate charges','F'],['Ring service bell','E'],['Pause','Esc']
+    ['Move / Sprint','W A S D / Shift'],['Look','Mouse'],['Jump','Space'],['Select tool','1 – 7 / Wheel'],['Use tool / Throw TNT','Left click'],['Detonate TNT','Right click / F'],['Ring service bell','E'],['Pause','Esc']
   ]
   el('keys').innerHTML=controls.map(([key,value])=>'<div><dt>'+key+'</dt><dd>'+value+'</dd></div>').join('')
   el('controls').addEventListener('click',()=>guide.showModal())
@@ -239,12 +244,14 @@ function launch(){
   canvas.addEventListener('contextmenu',e=>e.preventDefault())
   canvas.addEventListener('pointerdown',e=>{
     if(e.pointerType==='touch')return
-    if(mode==='title'){begin();return}
-    if(mode!=='playing'||e.button!==0)return
+    if(mode==='title'&&e.button===0){begin();return}
+    if(mode!=='playing')return
+    if(e.button===2){e.preventDefault();belt.detonate();return}
+    if(e.button!==0)return
     belt.use()
-    fireHeld=true
+    fireHeld=selected!==3
   })
-  addEventListener('pointerup',()=>{fireHeld=false})
+  addEventListener('pointerup',e=>{if(e.button===0)fireHeld=false})
   document.addEventListener('mousemove',e=>{
     if(mode==='playing'&&(document.pointerLockElement===canvas||e.target===canvas))player.look(e.movementX,e.movementY)
   })
@@ -261,7 +268,8 @@ function launch(){
     if(['Space','Tab','ArrowUp','ArrowDown','ArrowLeft','ArrowRight'].includes(e.code))e.preventDefault()
     held.add(e.code)
     if(e.repeat)return
-    if(/^Digit[1-4]$/.test(e.code))select(Number(e.code.slice(5))-1)
+    const number=e.code.startsWith('Digit')?Number(e.code.slice(5)):0
+    if(number>=1&&number<=toolNames.length)select(number-1)
     if(e.code==='Space')jumpQueued=true
     if(e.code==='KeyF')belt.detonate()
     if(e.code==='KeyE')interact()
@@ -270,7 +278,7 @@ function launch(){
   canvas.addEventListener('wheel',e=>{
     if(mode!=='playing')return
     e.preventDefault()
-    select((selected+(e.deltaY>0?1:3))%4)
+    select((selected+Math.sign(e.deltaY)+toolNames.length)%toolNames.length)
   },{passive:false})
   addEventListener('blur',pauseGame)
   document.addEventListener('visibilitychange',()=>{if(document.hidden)pauseGame()})
@@ -303,9 +311,9 @@ function launch(){
       e.preventDefault()
       if(mode!=='playing')return
       if(button.dataset.action==='jump')jumpQueued=true
-      else if(button.dataset.action==='fire'){belt.use();fireHeld=true}
-      else if(nearBell())interact()
-      else belt.detonate()
+      else if(button.dataset.action==='fire'){belt.use();fireHeld=selected!==3}
+      else if(button.dataset.action==='detonate')belt.detonate()
+      else interact()
     })
   })
   let last=performance.now(),lastHint=''
@@ -326,10 +334,16 @@ function launch(){
         shadowTime-=dt;shadowDelay-=dt
         if(shadowDelay<=0){renderer.shadowMap.needsUpdate=true;shadowDelay=.09}
       }
-      if(previousCharges!==belt.charges){markEquipped(selected,belt.charges);previousCharges=belt.charges}
+      if(previousCharges!==belt.charges){
+        markEquipped(selected,belt.charges)
+        touchDetonate.hidden=belt.charges===0
+        previousCharges=belt.charges
+      }
       let message=''
-      if(nearBell()) message=isTouch?'Use · Ring service bell':'[ E ]   Ring service bell'
-      else if(selected===3&&belt.charges)message=isTouch?'Use · Detonate':'[ F ]   Detonate'
+      const withinReach=nearBell()
+      if(isTouch&&touchRing.hidden===withinReach)touchRing.hidden=!withinReach
+      if(withinReach) message=isTouch?'Ring the service bell':'[ E ]   Ring service bell'
+      else if(selected===3&&!isTouch)message='Left click · Throw TNT    /    Right click · Detonate'
       if(message!==lastHint||el('hint').style.display==='none'&&message){
         el('hint').textContent=message;el('hint').style.display=message?'block':'none';lastHint=message
       }
