@@ -19,16 +19,38 @@ Minor Renovations is a first-person demolition sandbox in Waiver Bay. The first 
 
 Touch controls include a movement stick, drag-to-look, and on-screen tool and vehicle actions. Controls are also available from the game’s help panel.
 
-## Build process
+## How the destructible world works
 
-I wanted to make a browser game where you could cut an opening in a wall and walk through it. The town is built from 25 cm voxels, grouped into chunks. A tool hit removes cells, and the game updates the mesh and collision data for the affected area.
+1. **Represent the town as cells.** Buildings use 0.25-metre voxels with material types such as brick, wood, glass, and metal. The world indexes occupied cells into chunks. Chunk meshing emits exposed faces, so solid interiors do not generate visible geometry.
+2. **Turn a tool action into voxel edits.** The tool logic resolves hits against the world and removes affected cells. The voxel engine marks relevant chunks for mesh updates and keeps the renderer in sync with collision queries. This lets the rest of the town stay in place when a small area changes.
+3. **Find and simulate unsupported pieces.** After a cut, a connectivity search traces support through the remaining cells and down toward the ground. Disconnected sections can detach and move. Smaller fragments have their own collision and settling logic. This is a local game simulation for the sandbox.
+4. **Save the local sandbox state.** The checkpoint store keeps a quick-save in IndexedDB and can fall back to memory when browser storage is unavailable. For a restore change, test both the player state and the damaged world.
 
-A connectivity search checks whether the surrounding blocks still have a path to a foundation. Sections that lose support can break away and fall, with smaller fragments handled separately. That lets a cut in the wall turn into a larger collapse when it removes the right support.
+## Find your way around the code
 
-## What I learned
+| File | Responsibility |
+| --- | --- |
+| [src/main.ts](src/main.ts) | Scene lifecycle, input, tool selection, checkpoints, and update loop |
+| [src/voxel.ts](src/voxel.ts) | Cell storage, chunk meshes, support detection, collisions, and fragments |
+| [src/tools.ts](src/tools.ts) | Tool actions, hit handling, and associated effects |
+| [src/town.ts](src/town.ts) and [src/truck.ts](src/truck.ts) | Town construction and the driveable loader |
+| [src/checkpoint.ts](src/checkpoint.ts) | Local checkpoint storage and memory fallback |
 
-I learned that destruction has three jobs: changing the world's data, finding what still has support, and updating what the player can see and collide with. Dividing the world into chunks makes it practical to rebuild a small area each time something breaks.
+## Run and check a change
+
+Use Node.js 22.12 or newer and a browser with WebGL 2.
+
+```sh
+npm ci
+npm run dev
+```
+
+Open the Vite development URL after starting the server. Run `npm run build` in a separate shell. The build runs TypeScript checking and produces `dist/` with relative asset paths. Use `npm run preview` to serve that build locally. The [Pages workflow](.github/workflows/pages.yml) publishes from `master`.
+
+For manual QA, start the work order, cut an opening and walk through it, remove support beneath a section, then save and reload the changed scene. Test the loader and touch interface separately if your change touches input or collisions.
 
 ## Gameplay preview
 
 https://github.com/user-attachments/assets/3ba0e9dc-6275-4063-a84a-946c8797f608
+
+[Watch the original recording on X](https://x.com/willz4400/status/2123817402840515039).
