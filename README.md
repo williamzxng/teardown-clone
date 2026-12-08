@@ -51,6 +51,6 @@ For manual QA, start the work order, cut an opening and walk through it, remove 
 
 ## Gameplay preview
 
-[![Minor Renovations gameplay preview](https://pbs.twimg.com/amplify_video_thumb/2123816466407653376/img/XdgB5TsOUd8ueoxP.jpg)](https://x.com/willz4400/status/2123817402840515039)
+https://github.com/user-attachments/assets/3ba0e9dc-6275-4063-a84a-946c8797f608
 
 [Watch the original recording on X](https://x.com/willz4400/status/2123817402840515039).
