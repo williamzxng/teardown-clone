@@ -1,6 +1,6 @@
 # Minor Renovations
 
-[Play Minor Renovations](https://williamzxng.github.io/teardown-clone/)
+[Play Minor Renovations](https://williamzxng.github.io/teardown-clone/) · [Watch the demo clip on X](https://x.com/willz4400/status/2123817402840515039)
 
 A first-person demolition sandbox in the coastal town of Waiver Bay. Your first work order is to install a walk-up window at the Permit Office. Pick a tool and make the opening yourself.
 
